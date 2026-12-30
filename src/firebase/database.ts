@@ -15,6 +15,7 @@ import {
   type AppSettings,
   type GameHistoryRecord,
   type GameSession,
+  type OnlineHostSecrets,
   type OnlinePrivateIdentity,
   type OnlineRoomMeta,
   type OnlineRoomSnapshot,
@@ -96,8 +97,9 @@ export const RECOMMENDED_RTDB_RULES = `{
           ".write": "auth != null && root.child('rooms/' + $roomCode + '/meta/hostUid').val() === auth.uid"
         },
         "votes": {
+          ".read": "auth != null && root.child('rooms/' + $roomCode + '/meta/hostUid').val() === auth.uid",
+          ".write": "auth != null && root.child('rooms/' + $roomCode + '/meta/hostUid').val() === auth.uid",
           "$round": {
-            ".read": "auth != null",
             "$voterUid": {
               ".write": "auth != null && auth.uid === $voterUid"
             }
@@ -108,6 +110,10 @@ export const RECOMMENDED_RTDB_RULES = `{
             ".read": "auth != null && auth.uid === $playerUid",
             ".write": "auth != null && root.child('rooms/' + $roomCode + '/meta/hostUid').val() === auth.uid"
           }
+        },
+        "hostSecrets": {
+          ".read": "auth != null && root.child('rooms/' + $roomCode + '/meta/hostUid').val() === auth.uid",
+          ".write": "auth != null && root.child('rooms/' + $roomCode + '/meta/hostUid').val() === auth.uid"
         }
       }
     }
@@ -409,6 +415,7 @@ export async function createOnlineRoom(params: {
     isReady: true,
     isHost: true,
     hasVoted: false,
+    hasConfirmedReveal: false,
     turnOrderIndex: 0,
     joinedAt: now,
   };
@@ -475,6 +482,7 @@ export async function joinOnlineRoom(params: {
         isReady: false,
         isHost: meta.hostUid === params.uid,
         hasVoted: false,
+        hasConfirmedReveal: false,
         turnOrderIndex: playerCount,
         joinedAt: Date.now(),
       };
@@ -487,28 +495,63 @@ export function subscribeOnlineRoom(
   cb: (snapshot: OnlineRoomSnapshot | null) => void,
   onError?: (err: Error) => void,
 ): Unsubscribe {
-  return onValue(
-    ref(rtdb, `rooms/${roomCode}`),
+  // Subscribe to each public child node separately so strict RTDB rules on
+  // `private`, `hostSecrets`, and `votes` never trigger PERMISSION_DENIED.
+  let meta: OnlineRoomMeta | null = null;
+  let players: Record<string, OnlinePlayerPublic> = {};
+  let state: OnlineRoomState | null = null;
+  let metaLoaded = false;
+  let stateLoaded = false;
+
+  const emit = () => {
+    if (!metaLoaded) return;
+    if (!meta) {
+      cb(null);
+      return;
+    }
+    if (!stateLoaded || !state) return;
+    cb({
+      meta,
+      players,
+      state,
+      votes: {},
+    });
+  };
+
+  const unsubMeta = onValue(
+    ref(rtdb, `rooms/${roomCode}/meta`),
     (snap) => {
-      if (!snap.exists()) {
-        cb(null);
-        return;
-      }
-      const val = snap.val() as OnlineRoomSnapshot;
-      if (!val.meta) {
-        cb(null);
-        return;
-      }
-      // Never leak private identities via room subscription; only pick public keys
-      cb({
-        meta: val.meta,
-        players: val.players || {},
-        state: val.state,
-        votes: val.votes || {},
-      });
+      metaLoaded = true;
+      meta = snap.exists() ? (snap.val() as OnlineRoomMeta) : null;
+      emit();
     },
     (err) => onError?.(err),
   );
+
+  const unsubPlayers = onValue(
+    ref(rtdb, `rooms/${roomCode}/players`),
+    (snap) => {
+      players = snap.exists() ? (snap.val() as Record<string, OnlinePlayerPublic>) : {};
+      emit();
+    },
+    (err) => onError?.(err),
+  );
+
+  const unsubState = onValue(
+    ref(rtdb, `rooms/${roomCode}/state`),
+    (snap) => {
+      stateLoaded = true;
+      state = snap.exists() ? (snap.val() as OnlineRoomState) : null;
+      emit();
+    },
+    (err) => onError?.(err),
+  );
+
+  return () => {
+    unsubMeta();
+    unsubPlayers();
+    unsubState();
+  };
 }
 
 export function subscribeMyPrivateIdentity(
@@ -553,12 +596,83 @@ export async function assignOnlinePrivateIdentities(
   await set(ref(rtdb, `rooms/${roomCode}/private`), sanitizeForRtdb(identities));
 }
 
+export async function saveOnlineHostSecrets(
+  roomCode: string,
+  secrets: OnlineHostSecrets,
+): Promise<void> {
+  await set(ref(rtdb, `rooms/${roomCode}/hostSecrets`), sanitizeForRtdb(secrets));
+}
+
+export async function loadOnlineHostSecrets(
+  roomCode: string,
+): Promise<OnlineHostSecrets | null> {
+  const snap = await get(ref(rtdb, `rooms/${roomCode}/hostSecrets`));
+  return snap.exists() ? (snap.val() as OnlineHostSecrets) : null;
+}
+
+export async function confirmOnlineRoleReveal(
+  roomCode: string,
+  uid: string,
+): Promise<void> {
+  await update(ref(rtdb, `rooms/${roomCode}/players/${uid}`), {
+    hasConfirmedReveal: true,
+  });
+}
+
+export async function submitOnlineMrWhiteGuess(
+  roomCode: string,
+  uid: string,
+  guess: string,
+): Promise<void> {
+  await update(ref(rtdb, `rooms/${roomCode}/players/${uid}`), {
+    mrWhiteGuess: guess.trim(),
+  });
+}
+
+export async function resetOnlinePlayersForNewGame(
+  roomCode: string,
+  playerUids: string[],
+  hostUid: string,
+): Promise<void> {
+  const updates: Record<string, unknown> = {};
+  for (const uid of playerUids) {
+    updates[`rooms/${roomCode}/players/${uid}/isAlive`] = true;
+    updates[`rooms/${roomCode}/players/${uid}/hasVoted`] = false;
+    updates[`rooms/${roomCode}/players/${uid}/hasConfirmedReveal`] = false;
+    updates[`rooms/${roomCode}/players/${uid}/mrWhiteGuess`] = null;
+    updates[`rooms/${roomCode}/players/${uid}/eliminatedRound`] = null;
+    updates[`rooms/${roomCode}/players/${uid}/revealedRole`] = null;
+    updates[`rooms/${roomCode}/players/${uid}/isReady`] = uid === hostUid;
+  }
+  updates[`rooms/${roomCode}/votes`] = null;
+  updates[`rooms/${roomCode}/private`] = null;
+  updates[`rooms/${roomCode}/hostSecrets`] = null;
+  await update(ref(rtdb), updates);
+}
+
 export async function updateOnlinePlayerPublic(
   roomCode: string,
   uid: string,
-  patch: Partial<OnlinePlayerPublic>,
+  patch: { [K in keyof OnlinePlayerPublic]?: OnlinePlayerPublic[K] | null },
 ): Promise<void> {
-  await update(ref(rtdb, `rooms/${roomCode}/players/${uid}`), sanitizeForRtdb(patch));
+  // Pass through nulls explicitly so RTDB deletes cleared keys (e.g. eliminatedRound)
+  const clean: Record<string, unknown> = {};
+  for (const [key, val] of Object.entries(patch)) {
+    if (val === undefined) continue;
+    clean[key] = val === null ? null : sanitizeForRtdb(val);
+  }
+  if (Object.keys(clean).length === 0) return;
+  await update(ref(rtdb, `rooms/${roomCode}/players/${uid}`), clean);
+}
+
+export async function loadOnlineVotesForRound(
+  roomCode: string,
+  roundKey: string,
+): Promise<Record<string, { targetUid: string; timestamp: number }>> {
+  const snap = await get(ref(rtdb, `rooms/${roomCode}/votes/${roundKey}`));
+  return snap.exists()
+    ? (snap.val() as Record<string, { targetUid: string; timestamp: number }>)
+    : {};
 }
 
 export async function submitOnlineVote(

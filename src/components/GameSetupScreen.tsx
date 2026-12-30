@@ -302,7 +302,7 @@ export function GameSetupScreen({
         </div>
       </header>
 
-      <main className="max-w-6xl w-full mx-auto px-4 sm:px-6 py-6 pb-32 flex-1">
+      <main className="max-w-6xl w-full mx-auto px-4 sm:px-6 lg:px-8 py-6 pb-40 flex-1">
         <div className="grid grid-cols-1 lg:grid-cols-12 gap-6 items-start">
           {/* Left column: Player Registration */}
           <section className="lg:col-span-6 space-y-5">

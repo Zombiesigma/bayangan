@@ -39,7 +39,7 @@ import {
   type UserProfile,
   type WordPair,
 } from './types/game';
-import { configureFeedback } from './utils/audio';
+import { configureFeedback, initAudioUnlock, playClick, playToggle } from './utils/audio';
 import { Scene3DBackdrop } from './components/Scene3DBackdrop';
 import { SplashScreen, OnboardingScreen } from './components/SplashAndOnboarding';
 import { AuthScreen } from './components/AuthScreen';
@@ -138,6 +138,26 @@ function BayangApp() {
       vibration: appSettings.vibrationEnabled,
     });
   }, [appSettings.soundEnabled, appSettings.vibrationEnabled]);
+
+  // Unlock AudioContext on first user gesture and play tactile click on any button/switch
+  useEffect(() => {
+    const cleanupUnlock = initAudioUnlock();
+    const handleDelegatedClick = (e: MouseEvent) => {
+      const target = e.target as HTMLElement | null;
+      if (!target) return;
+      const interactive = target.closest(
+        'button:not([disabled]), [role="switch"]:not([aria-disabled="true"]), a[href]',
+      ) as HTMLElement | null;
+      if (!interactive) return;
+      if (interactive.dataset.silent === 'true') return;
+      playClick();
+    };
+    document.addEventListener('click', handleDelegatedClick, { capture: true });
+    return () => {
+      cleanupUnlock();
+      document.removeEventListener('click', handleDelegatedClick, { capture: true });
+    };
+  }, []);
 
   // Listen to Firebase Auth state
   useEffect(() => {
@@ -394,6 +414,14 @@ function BayangApp() {
     }
   }, [user, notify]);
 
+  const handleToggleSoundQuick = useCallback(() => {
+    const next = !appSettings.soundEnabled;
+    // Update flag before playing confirmation sound so turning ON is heard immediately
+    configureFeedback({ sound: next, vibration: appSettings.vibrationEnabled });
+    if (next) playToggle(true);
+    handleUpdateSettings({ soundEnabled: next });
+  }, [appSettings.soundEnabled, appSettings.vibrationEnabled, handleUpdateSettings]);
+
   const show3DBackdrop =
     screen === 'SPLASH' || screen === 'AUTH' || screen === 'ONBOARDING' || screen === 'MENU';
 
@@ -401,7 +429,7 @@ function BayangApp() {
   const totalWordPairs = getAllWordPairs(customWords).length;
 
   return (
-    <div className="min-h-[100dvh] w-full relative">
+    <div className="min-h-[100dvh] w-full relative isolate flex flex-col">
       {show3DBackdrop && (
         <Scene3DBackdrop
           theme={appSettings.theme}
@@ -459,6 +487,8 @@ function BayangApp() {
           activeSession={activeSession}
           totalWordPairs={totalWordPairs}
           customWallpaperUrl={wallpaperUrl}
+          soundEnabled={appSettings.soundEnabled}
+          onToggleSound={handleToggleSoundQuick}
           onNavigate={(next) => {
             if (next === 'SETUP') setSetupInitialMode('CLASSIC');
             setScreen(next);
@@ -502,6 +532,8 @@ function BayangApp() {
       {screen === 'GAME' && playingSession && (
         <PassAndPlayFlow
           session={playingSession}
+          soundEnabled={appSettings.soundEnabled}
+          onToggleSound={handleToggleSoundQuick}
           onUpdateSession={handleUpdateGameSession}
           onCompleteGame={handleCompletePassAndPlay}
           onPlayAgain={() => {

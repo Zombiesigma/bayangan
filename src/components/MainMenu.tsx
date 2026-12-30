@@ -12,6 +12,8 @@ import {
   Sparkles,
   Trash2,
   Users,
+  Volume2,
+  VolumeX,
 } from 'lucide-react';
 import { getFavoriteRole, getModeDisplayName } from '../engine/gameEngine';
 import type { AppScreen, GameSession, UserProfile } from '../types/game';
@@ -23,6 +25,8 @@ interface MainMenuProps {
   activeSession: GameSession | null;
   totalWordPairs: number;
   customWallpaperUrl?: string | null;
+  soundEnabled: boolean;
+  onToggleSound: () => void;
   onNavigate: (screen: AppScreen) => void;
   onResumeActive: () => void;
   onDiscardActive: () => void;
@@ -34,6 +38,8 @@ export function MainMenu({
   activeSession,
   totalWordPairs,
   customWallpaperUrl,
+  soundEnabled,
+  onToggleSound,
   onNavigate,
   onResumeActive,
   onDiscardActive,
@@ -110,36 +116,52 @@ export function MainMenu({
       )}
 
       {/* Clean single-row top bar */}
-      <header className="w-full max-w-6xl mx-auto px-4 sm:px-6 lg:px-8 h-16 flex items-center justify-between gap-4 pt-safe">
-        <BayangLogo size={34} wordmarkClassName="text-lg" />
-        <div className="flex items-center gap-2">
-          <button
-            type="button"
-            onClick={() => {
-              playClick();
-              onNavigate('SETTINGS');
-            }}
-            aria-label="Pengaturan"
-            className="min-h-[44px] min-w-[44px] rounded-xl flex items-center justify-center text-slate-600 dark:text-slate-300 hover:bg-slate-200/70 dark:hover:bg-slate-800/80 transition-colors"
-          >
-            <Settings className="w-5 h-5" />
-          </button>
-          <button
-            type="button"
-            onClick={() => {
-              playClick();
-              onLogout();
-            }}
-            className="min-h-[44px] px-3 rounded-xl flex items-center gap-1.5 text-xs font-medium text-slate-600 dark:text-slate-300 hover:bg-slate-200/70 dark:hover:bg-slate-800/80 transition-colors whitespace-nowrap"
-          >
-            <LogOut className="w-4 h-4" />
-            <span className="hidden sm:inline">Keluar</span>
-          </button>
+      <header className="sticky top-0 z-20 w-full bg-[#F4F6FA]/85 dark:bg-[#0B0F17]/85 border-b border-slate-200/70 dark:border-slate-800/60 pt-safe">
+        <div className="w-full max-w-6xl mx-auto px-4 sm:px-6 lg:px-8 h-14 sm:h-16 flex items-center justify-between gap-3">
+          <BayangLogo size={32} wordmarkClassName="text-base sm:text-lg" />
+          <div className="flex items-center gap-1 sm:gap-2">
+            <button
+              type="button"
+              data-silent="true"
+              onClick={onToggleSound}
+              aria-label={soundEnabled ? 'Matikan efek suara' : 'Aktifkan efek suara'}
+              title={soundEnabled ? 'Suara aktif' : 'Suara mati'}
+              className={`min-h-[44px] min-w-[44px] rounded-xl flex items-center justify-center transition-colors ${
+                soundEnabled
+                  ? 'text-[#3B82F6] dark:text-[#60A5FA] hover:bg-[#3B82F6]/10'
+                  : 'text-slate-400 hover:bg-slate-200/70 dark:hover:bg-slate-800/80'
+              }`}
+            >
+              {soundEnabled ? <Volume2 className="w-5 h-5" /> : <VolumeX className="w-5 h-5" />}
+            </button>
+            <button
+              type="button"
+              onClick={() => {
+                playClick();
+                onNavigate('SETTINGS');
+              }}
+              aria-label="Pengaturan"
+              className="min-h-[44px] min-w-[44px] rounded-xl flex items-center justify-center text-slate-600 dark:text-slate-300 hover:bg-slate-200/70 dark:hover:bg-slate-800/80 transition-colors"
+            >
+              <Settings className="w-5 h-5" />
+            </button>
+            <button
+              type="button"
+              onClick={() => {
+                playClick();
+                onLogout();
+              }}
+              className="min-h-[44px] px-2.5 sm:px-3 rounded-xl flex items-center gap-1.5 text-xs font-medium text-slate-600 dark:text-slate-300 hover:bg-slate-200/70 dark:hover:bg-slate-800/80 transition-colors whitespace-nowrap"
+            >
+              <LogOut className="w-4 h-4" />
+              <span className="hidden sm:inline">Keluar</span>
+            </button>
+          </div>
         </div>
       </header>
 
-      <main className="w-full max-w-6xl mx-auto px-4 sm:px-6 lg:px-8 pt-4 pb-12 flex-1">
-        <div className="grid grid-cols-1 lg:grid-cols-12 gap-6 lg:gap-8 items-start">
+      <main className="w-full max-w-6xl mx-auto px-4 sm:px-6 lg:px-8 pt-6 sm:pt-8 pb-16 flex-1">
+        <div className="grid grid-cols-1 lg:grid-cols-12 gap-6 lg:gap-10 items-start">
           {/* Left hero & primary CTAs */}
           <div className="lg:col-span-7 flex flex-col gap-6">
             <div className="py-4 sm:py-8">

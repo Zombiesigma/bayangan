@@ -241,6 +241,8 @@ export interface OnlinePlayerPublic {
   isReady: boolean;
   isHost: boolean;
   hasVoted: boolean;
+  hasConfirmedReveal?: boolean;
+  mrWhiteGuess?: string | null;
   turnOrderIndex: number;
   joinedAt: number;
   eliminatedRound?: number;
@@ -252,9 +254,18 @@ export interface OnlinePrivateIdentity {
   secretWord: string | null;
 }
 
+export interface OnlineHostSecrets {
+  civilianWord: string;
+  undercoverWord: string;
+  roles: Record<string, Role>;
+}
+
 export interface OnlineRoomState {
   phase: GamePhase;
   currentRound: number;
+  totalDiscussionRounds?: number;
+  revealOrder?: string[];
+  activeRevealIndex?: number;
   turnOrder: string[];
   activeSpeakerIndex: number;
   timerEndAt: number | null;
@@ -264,6 +275,7 @@ export interface OnlineRoomState {
   lastVoteResult: VoteResultSummary | null;
   votingHistory: VoteResultSummary[];
   pendingEliminatedUid: string | null;
+  lastMrWhiteWrongGuess?: { playerName: string; guessedWord: string } | null;
   winner: GameWinnerInfo | null;
   revealedCivilianWord?: string;
   revealedUndercoverWord?: string;

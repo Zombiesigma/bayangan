@@ -13,6 +13,8 @@ import {
   SkipForward,
   Trophy,
   UserX,
+  Volume2,
+  VolumeX,
   Vote as VoteIcon,
 } from 'lucide-react';
 import {
@@ -25,6 +27,7 @@ import {
 import type { GamePlayer, GameSession, Vote } from '../types/game';
 import {
   playCardFlip,
+  playCardHide,
   playClick,
   playElimination,
   playError,
@@ -36,6 +39,8 @@ import {
 
 interface PassAndPlayFlowProps {
   session: GameSession;
+  soundEnabled: boolean;
+  onToggleSound: () => void;
   onUpdateSession: (next: GameSession) => void;
   onCompleteGame: (finished: GameSession) => void;
   onPlayAgain: () => void;
@@ -44,6 +49,8 @@ interface PassAndPlayFlowProps {
 
 export function PassAndPlayFlow({
   session,
+  soundEnabled,
+  onToggleSound,
   onUpdateSession,
   onCompleteGame,
   onPlayAgain,
@@ -179,7 +186,7 @@ export function PassAndPlayFlow({
 
   const handleHideIdentity = () => {
     if (!currentRevealPlayer) return;
-    playClick();
+    playCardHide();
     const updatedPlayers = session.players.map((p, idx) =>
       idx === session.activeRevealIndex ? { ...p, hasRevealed: true } : p,
     );
@@ -485,17 +492,32 @@ export function PassAndPlayFlow({
             {getModeDisplayName(session.gameMode)} · {alivePlayers.length}/{session.players.length} bertahan · Ronde {session.currentRound}
           </p>
         </div>
-        <button
-          type="button"
-          onClick={() => {
-            playClick();
-            setShowExitConfirm(true);
-          }}
-          className="min-h-[40px] px-3 rounded-xl text-xs font-medium text-slate-600 dark:text-slate-300 hover:bg-slate-200/70 dark:hover:bg-slate-800 flex items-center gap-1.5 shrink-0 whitespace-nowrap"
-        >
-          <Home className="w-4 h-4" />
-          <span className="hidden sm:inline">Menu</span>
-        </button>
+        <div className="flex items-center gap-1 shrink-0">
+          <button
+            type="button"
+            data-silent="true"
+            onClick={onToggleSound}
+            aria-label={soundEnabled ? 'Matikan efek suara' : 'Aktifkan efek suara'}
+            className={`min-h-[40px] min-w-[40px] rounded-xl flex items-center justify-center transition-colors ${
+              soundEnabled
+                ? 'text-[#3B82F6] dark:text-[#60A5FA] hover:bg-[#3B82F6]/10'
+                : 'text-slate-400 hover:bg-slate-200/70 dark:hover:bg-slate-800'
+            }`}
+          >
+            {soundEnabled ? <Volume2 className="w-4 h-4" /> : <VolumeX className="w-4 h-4" />}
+          </button>
+          <button
+            type="button"
+            onClick={() => {
+              playClick();
+              setShowExitConfirm(true);
+            }}
+            className="min-h-[40px] px-3 rounded-xl text-xs font-medium text-slate-600 dark:text-slate-300 hover:bg-slate-200/70 dark:hover:bg-slate-800 flex items-center gap-1.5 shrink-0 whitespace-nowrap"
+          >
+            <Home className="w-4 h-4" />
+            <span className="hidden sm:inline">Menu</span>
+          </button>
+        </div>
       </div>
     </header>
   );
@@ -677,26 +699,26 @@ export function PassAndPlayFlow({
               </button>
             </div>
           ) : (
-            <div className="my-auto perspective-1200">
+            <div className="my-auto perspective-1200 py-2">
               <div
-                className={`relative w-full min-h-[370px] transition-transform duration-500 transform-style-3d ${
+                className={`relative grid w-full transition-transform duration-500 ease-out transform-style-3d ${
                   session.revealCardOpen ? 'rotate-y-180' : ''
                 }`}
               >
                 {/* Front side: Private prompt */}
-                <div className="absolute inset-0 backface-hidden rounded-3xl bg-white dark:bg-[#111827] border border-slate-200 dark:border-slate-700 p-7 flex flex-col items-center justify-between text-center shadow-xl shadow-black/15">
+                <div className="col-start-1 row-start-1 min-h-[380px] sm:min-h-[420px] backface-hidden rounded-3xl bg-white dark:bg-[#111827] border border-slate-200 dark:border-slate-700 p-6 sm:p-8 flex flex-col items-center justify-between text-center shadow-xl shadow-black/15">
                   <div
-                    className="w-16 h-16 rounded-2xl flex items-center justify-center text-white font-display font-bold text-2xl"
+                    className="w-16 h-16 rounded-2xl flex items-center justify-center text-white font-display font-bold text-2xl shrink-0"
                     style={{ backgroundColor: currentRevealPlayer.avatarColor }}
                   >
                     {currentRevealPlayer.name.slice(0, 1).toUpperCase()}
                   </div>
 
-                  <div>
+                  <div className="py-4">
                     <p className="text-xs font-medium text-slate-500 dark:text-slate-400">
                       Giliran rahasia
                     </p>
-                    <h2 className="mt-1 font-display text-3xl font-bold text-slate-900 dark:text-white">
+                    <h2 className="mt-1 font-display text-2xl sm:text-3xl font-bold text-slate-900 dark:text-white break-words">
                       {currentRevealPlayer.name}
                     </h2>
                     <p className="mt-3 text-sm text-slate-600 dark:text-slate-400 max-w-xs mx-auto">
@@ -706,8 +728,9 @@ export function PassAndPlayFlow({
 
                   <button
                     type="button"
+                    data-silent="true"
                     onClick={handleRevealIdentity}
-                    className="w-full min-h-[52px] rounded-xl bg-[#3B82F6] hover:bg-[#2563EB] text-white font-semibold text-sm flex items-center justify-center gap-2 transition-colors"
+                    className="w-full min-h-[52px] rounded-xl bg-[#3B82F6] hover:bg-[#2563EB] active:scale-[0.99] text-white font-semibold text-sm flex items-center justify-center gap-2 transition-all"
                   >
                     <Eye className="w-4 h-4" />
                     <span>Lihat Identitasku</span>
@@ -716,12 +739,12 @@ export function PassAndPlayFlow({
 
                 {/* Back side: Revealed secret card */}
                 <div
-                  className={`absolute inset-0 backface-hidden rotate-y-180 rounded-3xl bg-gradient-to-b ${roleAccent.bg} border-2 ${roleAccent.border} p-7 flex flex-col items-center justify-between text-center shadow-2xl`}
+                  className={`col-start-1 row-start-1 min-h-[380px] sm:min-h-[420px] backface-hidden rotate-y-180 rounded-3xl bg-gradient-to-b ${roleAccent.bg} border-2 ${roleAccent.border} p-6 sm:p-8 flex flex-col items-center justify-between text-center shadow-2xl`}
                 >
                   <div className="w-full flex items-center justify-between text-xs text-slate-300">
-                    <span>{currentRevealPlayer.name}</span>
+                    <span className="truncate pr-2">{currentRevealPlayer.name}</span>
                     {session.settings.revealDurationSec > 0 && session.revealCardOpen && (
-                      <span className="font-mono tabular-nums">
+                      <span className="font-mono tabular-nums shrink-0">
                         {revealSecondsLeft} dtk
                       </span>
                     )}
@@ -729,7 +752,7 @@ export function PassAndPlayFlow({
 
                   <div className="my-auto py-4">
                     <p className="text-xs text-slate-400">Peranmu</p>
-                    <p className={`mt-1 font-display text-3xl font-bold tracking-wider ${roleAccent.text}`}>
+                    <p className={`mt-1 font-display text-2xl sm:text-3xl font-bold tracking-wider ${roleAccent.text}`}>
                       {roleAccent.label}
                     </p>
 
@@ -743,7 +766,7 @@ export function PassAndPlayFlow({
                           </span>
                         </p>
                       ) : (
-                        <p className="mt-2 font-display text-3xl font-bold text-white tracking-wide">
+                        <p className="mt-2 font-display text-2xl sm:text-3xl font-bold text-white tracking-wide break-words">
                           {currentRevealPlayer.secretWord}
                         </p>
                       )}
@@ -756,8 +779,9 @@ export function PassAndPlayFlow({
 
                   <button
                     type="button"
+                    data-silent="true"
                     onClick={handleHideIdentity}
-                    className="w-full min-h-[52px] rounded-xl bg-white/12 hover:bg-white/20 border border-white/20 text-white font-semibold text-sm flex items-center justify-center gap-2 transition-colors"
+                    className="w-full min-h-[52px] rounded-xl bg-white/12 hover:bg-white/20 active:scale-[0.99] border border-white/20 text-white font-semibold text-sm flex items-center justify-center gap-2 transition-all"
                   >
                     <EyeOff className="w-4 h-4" />
                     <span>Sudah, Sembunyikan</span>

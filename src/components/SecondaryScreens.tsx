@@ -23,7 +23,7 @@ import type {
   WordPair,
 } from '../types/game';
 import { BayangLogo } from './Logo';
-import { playClick, playError } from '../utils/audio';
+import { playClick, playError, playToggle } from '../utils/audio';
 
 function SubHeader({ title, onBack }: { title: string; onBack: () => void }) {
   return (
@@ -613,7 +613,11 @@ export function SettingsScreen({
             <input
               type="checkbox"
               checked={settings.soundEnabled}
-              onChange={(e) => onUpdate({ soundEnabled: e.target.checked })}
+              onChange={(e) => {
+                const next = e.target.checked;
+                onUpdate({ soundEnabled: next });
+                if (next) window.setTimeout(() => playToggle(true), 20);
+              }}
               className="w-5 h-5 rounded text-[#3B82F6]"
             />
           </label>
@@ -623,7 +627,10 @@ export function SettingsScreen({
             <input
               type="checkbox"
               checked={settings.vibrationEnabled}
-              onChange={(e) => onUpdate({ vibrationEnabled: e.target.checked })}
+              onChange={(e) => {
+                playToggle(e.target.checked);
+                onUpdate({ vibrationEnabled: e.target.checked });
+              }}
               className="w-5 h-5 rounded text-[#3B82F6]"
             />
           </label>
