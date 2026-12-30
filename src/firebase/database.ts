@@ -4,7 +4,9 @@ import {
   get,
   update,
   remove,
+  push,
   onValue,
+  onChildAdded,
   type Unsubscribe,
 } from 'firebase/database';
 import { rtdb } from './config';
@@ -15,8 +17,10 @@ import {
   type AppSettings,
   type GameHistoryRecord,
   type GameSession,
+  type OnlineClueMessage,
   type OnlineHostSecrets,
   type OnlinePrivateIdentity,
+  type OnlineRepeatRequest,
   type OnlineRoomMeta,
   type OnlineRoomSnapshot,
   type OnlineRoomState,
@@ -114,6 +118,29 @@ export const RECOMMENDED_RTDB_RULES = `{
         "hostSecrets": {
           ".read": "auth != null && root.child('rooms/' + $roomCode + '/meta/hostUid').val() === auth.uid",
           ".write": "auth != null && root.child('rooms/' + $roomCode + '/meta/hostUid').val() === auth.uid"
+        },
+        "clues": {
+          ".read": "auth != null",
+          ".write": "auth != null && root.child('rooms/' + $roomCode + '/meta/hostUid').val() === auth.uid",
+          "$clueId": {
+            ".write": "auth != null && !data.exists() && newData.child('senderUid').val() === auth.uid"
+          }
+        },
+        "repeatRequests": {
+          ".read": "auth != null",
+          ".write": "auth != null && root.child('rooms/' + $roomCode + '/meta/hostUid').val() === auth.uid",
+          "$turnKey": {
+            "$requesterUid": {
+              ".write": "auth != null && (auth.uid === $requesterUid || root.child('rooms/' + $roomCode + '/meta/hostUid').val() === auth.uid)"
+            }
+          }
+        },
+        "webrtc": {
+          ".read": "auth != null",
+          ".write": "auth != null && root.child('rooms/' + $roomCode + '/meta/hostUid').val() === auth.uid",
+          "$turnKey": {
+            ".write": "auth != null"
+          }
         }
       }
     }
@@ -647,6 +674,9 @@ export async function resetOnlinePlayersForNewGame(
   updates[`rooms/${roomCode}/votes`] = null;
   updates[`rooms/${roomCode}/private`] = null;
   updates[`rooms/${roomCode}/hostSecrets`] = null;
+  updates[`rooms/${roomCode}/clues`] = null;
+  updates[`rooms/${roomCode}/repeatRequests`] = null;
+  updates[`rooms/${roomCode}/webrtc`] = null;
   await update(ref(rtdb), updates);
 }
 
@@ -722,4 +752,217 @@ export async function fetchOnlinePrivateIdentityForReveal(
 ): Promise<OnlinePrivateIdentity | null> {
   const snap = await get(ref(rtdb, `rooms/${roomCode}/private/${playerUid}`));
   return snap.exists() ? (snap.val() as OnlinePrivateIdentity) : null;
+}
+
+/* ---------------- ONLINE DISCUSSION: CLUE CHAT, REPEAT REQUESTS & WEBRTC ---------------- */
+
+export async function sendOnlineClueMessage(
+  roomCode: string,
+  msg: Omit<OnlineClueMessage, 'id'>,
+): Promise<void> {
+  const listRef = ref(rtdb, `rooms/${roomCode}/clues`);
+  const newRef = push(listRef);
+  await set(
+    newRef,
+    sanitizeForRtdb({
+      ...msg,
+      id: newRef.key || `${Date.now()}`,
+      text: msg.text.trim().slice(0, 280),
+    }),
+  );
+}
+
+export function subscribeOnlineClues(
+  roomCode: string,
+  cb: (messages: OnlineClueMessage[]) => void,
+): Unsubscribe {
+  return onValue(ref(rtdb, `rooms/${roomCode}/clues`), (snap) => {
+    if (!snap.exists()) {
+      cb([]);
+      return;
+    }
+    const obj = snap.val() as Record<string, OnlineClueMessage>;
+    const list = Object.values(obj).sort((a, b) => a.timestamp - b.timestamp);
+    cb(list);
+  });
+}
+
+export async function sendOnlineRepeatRequest(
+  roomCode: string,
+  turnKey: string,
+  requesterUid: string,
+  requesterName: string,
+  nextCount: number,
+): Promise<void> {
+  const safeCount = Math.min(2, Math.max(1, nextCount));
+  await set(
+    ref(rtdb, `rooms/${roomCode}/repeatRequests/${turnKey}/${requesterUid}`),
+    sanitizeForRtdb({
+      requesterUid,
+      requesterName,
+      count: safeCount,
+      timestamp: Date.now(),
+    }),
+  );
+}
+
+export function subscribeOnlineRepeatRequests(
+  roomCode: string,
+  turnKey: string,
+  cb: (requests: Record<string, OnlineRepeatRequest>) => void,
+): Unsubscribe {
+  return onValue(ref(rtdb, `rooms/${roomCode}/repeatRequests/${turnKey}`), (snap) => {
+    if (!snap.exists()) {
+      cb({});
+      return;
+    }
+    cb(snap.val() as Record<string, OnlineRepeatRequest>);
+  });
+}
+
+export async function clearOnlineWebRtcTurn(
+  roomCode: string,
+  turnKey: string,
+): Promise<void> {
+  await remove(ref(rtdb, `rooms/${roomCode}/webrtc/${turnKey}`)).catch(() => {});
+}
+
+export async function publishWebRtcSessionState(
+  roomCode: string,
+  turnKey: string,
+  speakerUid: string,
+  active: boolean,
+): Promise<void> {
+  await set(ref(rtdb, `rooms/${roomCode}/webrtc/${turnKey}/speaker`), {
+    uid: speakerUid,
+    active,
+    updatedAt: Date.now(),
+  });
+}
+
+export function subscribeWebRtcSpeakerState(
+  roomCode: string,
+  turnKey: string,
+  cb: (state: { uid: string; active: boolean; updatedAt: number } | null) => void,
+): Unsubscribe {
+  return onValue(ref(rtdb, `rooms/${roomCode}/webrtc/${turnKey}/speaker`), (snap) => {
+    cb(
+      snap.exists()
+        ? (snap.val() as { uid: string; active: boolean; updatedAt: number })
+        : null,
+    );
+  });
+}
+
+export async function publishWebRtcOffer(
+  roomCode: string,
+  turnKey: string,
+  listenerUid: string,
+  offer: RTCSessionDescriptionInit,
+): Promise<void> {
+  await set(
+    ref(rtdb, `rooms/${roomCode}/webrtc/${turnKey}/offers/${listenerUid}`),
+    sanitizeForRtdb({ type: offer.type, sdp: offer.sdp, ts: Date.now() }),
+  );
+}
+
+export function subscribeWebRtcOfferForListener(
+  roomCode: string,
+  turnKey: string,
+  listenerUid: string,
+  cb: (offer: { type: RTCSdpType; sdp: string; ts: number } | null) => void,
+): Unsubscribe {
+  return onValue(
+    ref(rtdb, `rooms/${roomCode}/webrtc/${turnKey}/offers/${listenerUid}`),
+    (snap) => {
+      cb(
+        snap.exists()
+          ? (snap.val() as { type: RTCSdpType; sdp: string; ts: number })
+          : null,
+      );
+    },
+  );
+}
+
+export async function publishWebRtcAnswer(
+  roomCode: string,
+  turnKey: string,
+  listenerUid: string,
+  answer: RTCSessionDescriptionInit,
+): Promise<void> {
+  await set(
+    ref(rtdb, `rooms/${roomCode}/webrtc/${turnKey}/answers/${listenerUid}`),
+    sanitizeForRtdb({ type: answer.type, sdp: answer.sdp, ts: Date.now() }),
+  );
+}
+
+export function subscribeWebRtcAnswerForSpeaker(
+  roomCode: string,
+  turnKey: string,
+  listenerUid: string,
+  cb: (answer: { type: RTCSdpType; sdp: string; ts: number } | null) => void,
+): Unsubscribe {
+  return onValue(
+    ref(rtdb, `rooms/${roomCode}/webrtc/${turnKey}/answers/${listenerUid}`),
+    (snap) => {
+      cb(
+        snap.exists()
+          ? (snap.val() as { type: RTCSdpType; sdp: string; ts: number })
+          : null,
+      );
+    },
+  );
+}
+
+export async function publishWebRtcCandidate(
+  roomCode: string,
+  turnKey: string,
+  channelKey: string,
+  candidate: RTCIceCandidateInit,
+): Promise<void> {
+  const candRef = push(
+    ref(rtdb, `rooms/${roomCode}/webrtc/${turnKey}/candidates/${channelKey}`),
+  );
+  await set(candRef, sanitizeForRtdb(candidate));
+}
+
+export function subscribeWebRtcCandidates(
+  roomCode: string,
+  turnKey: string,
+  channelKey: string,
+  cb: (candidate: RTCIceCandidateInit) => void,
+): Unsubscribe {
+  return onChildAdded(
+    ref(rtdb, `rooms/${roomCode}/webrtc/${turnKey}/candidates/${channelKey}`),
+    (snap) => {
+      if (snap.exists()) {
+        cb(snap.val() as RTCIceCandidateInit);
+      }
+    },
+  );
+}
+
+export async function publishWebRtcListenerJoin(
+  roomCode: string,
+  turnKey: string,
+  listenerUid: string,
+): Promise<void> {
+  await set(
+    ref(rtdb, `rooms/${roomCode}/webrtc/${turnKey}/listeners/${listenerUid}`),
+    Date.now(),
+  );
+}
+
+export function subscribeWebRtcListeners(
+  roomCode: string,
+  turnKey: string,
+  cb: (listenerUids: string[]) => void,
+): Unsubscribe {
+  return onValue(ref(rtdb, `rooms/${roomCode}/webrtc/${turnKey}/listeners`), (snap) => {
+    if (!snap.exists()) {
+      cb([]);
+      return;
+    }
+    cb(Object.keys(snap.val() as Record<string, number>));
+  });
 }

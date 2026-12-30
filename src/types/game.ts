@@ -260,10 +260,31 @@ export interface OnlineHostSecrets {
   roles: Record<string, Role>;
 }
 
+export type DiscussionCommMode = 'VOICE' | 'CHAT';
+
+export interface OnlineClueMessage {
+  id: string;
+  turnKey: string;
+  round: number;
+  senderUid: string;
+  senderName: string;
+  avatarColor: string;
+  text: string;
+  timestamp: number;
+}
+
+export interface OnlineRepeatRequest {
+  requesterUid: string;
+  requesterName: string;
+  count: number; // max 2 per turn
+  timestamp: number;
+}
+
 export interface OnlineRoomState {
   phase: GamePhase;
   currentRound: number;
   totalDiscussionRounds?: number;
+  discussionCommMode?: DiscussionCommMode;
   revealOrder?: string[];
   activeRevealIndex?: number;
   turnOrder: string[];

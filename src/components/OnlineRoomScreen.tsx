@@ -26,6 +26,7 @@ import {
 import {
   assignOnlinePrivateIdentities,
   clearOnlineVotesForRound,
+  clearOnlineWebRtcTurn,
   confirmOnlineRoleReveal,
   createOnlineRoom,
   getFirebaseErrorMessage,
@@ -44,6 +45,7 @@ import {
   updateOnlineRoomMeta,
   updateOnlineRoomState,
 } from '../firebase/database';
+import { DiscussionCommPanel } from './DiscussionCommPanel';
 import {
   calculateVoteResult,
   createGameSession,
@@ -56,6 +58,7 @@ import {
 import { WORD_CATEGORIES } from '../data/wordDatabase';
 import {
   DEFAULT_GAME_SETTINGS,
+  type DiscussionCommMode,
   type GameHistoryRecord,
   type GameMode,
   type GameSettings,
@@ -619,6 +622,19 @@ export function OnlineRoomScreen({
 
   /* ---------------- PHASE 2: DISCUSSION HANDLERS ---------------- */
 
+  const handleHostChangeDefaultCommMode = async (mode: DiscussionCommMode) => {
+    if (!room || !isHost) return;
+    if ((room.state.discussionCommMode || 'VOICE') === mode) return;
+    try {
+      await updateOnlineRoomState(room.meta.roomCode, {
+        ...room.state,
+        discussionCommMode: mode,
+      });
+    } catch (err) {
+      setError(getFirebaseErrorMessage(err));
+    }
+  };
+
   const handleHostNextSpeaker = async () => {
     if (!room || !isHost || actionBusy) return;
     playClick();
@@ -626,6 +642,12 @@ export function OnlineRoomScreen({
     setError(null);
     try {
       const aliveOrder = room.state.turnOrder.filter((uid) => room.players[uid]?.isAlive);
+      const speakerIdx = room.state.activeSpeakerIndex % Math.max(1, aliveOrder.length);
+      const prevSpeakerUid = aliveOrder[speakerIdx];
+      if (prevSpeakerUid) {
+        const prevTurnKey = `r${room.state.currentRound}_s${speakerIdx}_${prevSpeakerUid}`;
+        void clearOnlineWebRtcTurn(room.meta.roomCode, prevTurnKey);
+      }
       const nextIdx = room.state.activeSpeakerIndex + 1;
       if (nextIdx >= aliveOrder.length) {
         await clearOnlineVotesForRound(
@@ -662,6 +684,13 @@ export function OnlineRoomScreen({
     setActionBusy(true);
     setError(null);
     try {
+      const aliveOrder = room.state.turnOrder.filter((uid) => room.players[uid]?.isAlive);
+      const speakerIdx = room.state.activeSpeakerIndex % Math.max(1, aliveOrder.length);
+      const prevSpeakerUid = aliveOrder[speakerIdx];
+      if (prevSpeakerUid) {
+        const prevTurnKey = `r${room.state.currentRound}_s${speakerIdx}_${prevSpeakerUid}`;
+        void clearOnlineWebRtcTurn(room.meta.roomCode, prevTurnKey);
+      }
       await clearOnlineVotesForRound(
         room.meta.roomCode,
         `r${room.state.currentRound}`,
@@ -1693,6 +1722,23 @@ export function OnlineRoomScreen({
                 </p>
               )}
             </div>
+
+            {/* Real-time WebRTC Voice (Speaker -> Listeners) + Clue Chat + 2x Repeat Request */}
+            {currentSpeaker && (
+              <DiscussionCommPanel
+                roomCode={room.meta.roomCode}
+                currentRound={room.state.currentRound}
+                activeSpeakerIndex={room.state.activeSpeakerIndex % Math.max(1, myAliveOrder.length)}
+                currentSpeaker={currentSpeaker}
+                myUid={profile.uid}
+                myName={profile.displayName}
+                myAvatarColor={profile.avatarColor}
+                isMyAlive={Boolean(me?.isAlive)}
+                isHost={isHost}
+                defaultCommMode={room.state.discussionCommMode || 'VOICE'}
+                onHostChangeDefaultCommMode={(mode) => void handleHostChangeDefaultCommMode(mode)}
+              />
+            )}
 
             {/* Collapsible personal reminder (hidden by default, ONLY reads my own UID node) */}
             {myIdentity && (

@@ -1,6 +1,6 @@
 {
   "name": "BAYANG",
   "description": "Permainan deduksi sosial multipemain berbahasa Indonesia untuk 3-20 pemain dengan mode Pass-and-Play, Ruang Online realtime berbasis Firebase, dan Studio Tema & Audio AI.",
-  "requestFramePermissions": [],
+  "requestFramePermissions": ["microphone"],
   "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
 }
