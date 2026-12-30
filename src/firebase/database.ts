@@ -91,13 +91,13 @@ export const RECOMMENDED_RTDB_RULES = `{
           ".write": "auth != null && (!data.exists() || data.child('hostUid').val() === auth.uid)"
         },
         "players": {
-          ".read": "auth != null",
+          ".read": "auth != null && (root.child('rooms/' + $roomCode + '/meta/hostUid').val() === auth.uid || root.child('rooms/' + $roomCode + '/players/' + auth.uid).exists())",
           "$playerUid": {
             ".write": "auth != null && (auth.uid === $playerUid || root.child('rooms/' + $roomCode + '/meta/hostUid').val() === auth.uid)"
           }
         },
         "state": {
-          ".read": "auth != null",
+          ".read": "auth != null && root.child('rooms/' + $roomCode + '/players/' + auth.uid).exists()",
           ".write": "auth != null && root.child('rooms/' + $roomCode + '/meta/hostUid').val() === auth.uid"
         },
         "votes": {
@@ -105,13 +105,13 @@ export const RECOMMENDED_RTDB_RULES = `{
           ".write": "auth != null && root.child('rooms/' + $roomCode + '/meta/hostUid').val() === auth.uid",
           "$round": {
             "$voterUid": {
-              ".write": "auth != null && auth.uid === $voterUid"
+              ".write": "auth != null && auth.uid === $voterUid && root.child('rooms/' + $roomCode + '/players/' + auth.uid).exists()"
             }
           }
         },
         "private": {
           "$playerUid": {
-            ".read": "auth != null && auth.uid === $playerUid",
+            ".read": "auth != null && auth.uid === $playerUid && root.child('rooms/' + $roomCode + '/players/' + auth.uid).exists()",
             ".write": "auth != null && root.child('rooms/' + $roomCode + '/meta/hostUid').val() === auth.uid"
           }
         },
@@ -120,26 +120,26 @@ export const RECOMMENDED_RTDB_RULES = `{
           ".write": "auth != null && root.child('rooms/' + $roomCode + '/meta/hostUid').val() === auth.uid"
         },
         "clues": {
-          ".read": "auth != null",
+          ".read": "auth != null && root.child('rooms/' + $roomCode + '/players/' + auth.uid).exists()",
           ".write": "auth != null && root.child('rooms/' + $roomCode + '/meta/hostUid').val() === auth.uid",
           "$clueId": {
-            ".write": "auth != null && !data.exists() && newData.child('senderUid').val() === auth.uid"
+            ".write": "auth != null && !data.exists() && newData.child('senderUid').val() === auth.uid && root.child('rooms/' + $roomCode + '/players/' + auth.uid).exists()"
           }
         },
         "repeatRequests": {
-          ".read": "auth != null",
+          ".read": "auth != null && root.child('rooms/' + $roomCode + '/players/' + auth.uid).exists()",
           ".write": "auth != null && root.child('rooms/' + $roomCode + '/meta/hostUid').val() === auth.uid",
           "$turnKey": {
             "$requesterUid": {
-              ".write": "auth != null && (auth.uid === $requesterUid || root.child('rooms/' + $roomCode + '/meta/hostUid').val() === auth.uid)"
+              ".write": "auth != null && root.child('rooms/' + $roomCode + '/players/' + auth.uid).exists() && (auth.uid === $requesterUid || root.child('rooms/' + $roomCode + '/meta/hostUid').val() === auth.uid)"
             }
           }
         },
         "webrtc": {
-          ".read": "auth != null",
+          ".read": "auth != null && root.child('rooms/' + $roomCode + '/players/' + auth.uid).exists()",
           ".write": "auth != null && root.child('rooms/' + $roomCode + '/meta/hostUid').val() === auth.uid",
           "$turnKey": {
-            ".write": "auth != null"
+            ".write": "auth != null && root.child('rooms/' + $roomCode + '/players/' + auth.uid).exists()"
           }
         }
       }
@@ -854,15 +854,35 @@ export function subscribeWebRtcSpeakerState(
   });
 }
 
+export async function clearWebRtcPeerSignaling(
+  roomCode: string,
+  turnKey: string,
+  listenerUid: string,
+): Promise<void> {
+  const updates: Record<string, null> = {
+    [`rooms/${roomCode}/webrtc/${turnKey}/offers/${listenerUid}`]: null,
+    [`rooms/${roomCode}/webrtc/${turnKey}/answers/${listenerUid}`]: null,
+    [`rooms/${roomCode}/webrtc/${turnKey}/candidates/s_${listenerUid}`]: null,
+    [`rooms/${roomCode}/webrtc/${turnKey}/candidates/l_${listenerUid}`]: null,
+  };
+  await update(ref(rtdb), updates).catch(() => {});
+}
+
 export async function publishWebRtcOffer(
   roomCode: string,
   turnKey: string,
   listenerUid: string,
   offer: RTCSessionDescriptionInit,
+  offerId?: string,
 ): Promise<void> {
   await set(
     ref(rtdb, `rooms/${roomCode}/webrtc/${turnKey}/offers/${listenerUid}`),
-    sanitizeForRtdb({ type: offer.type, sdp: offer.sdp, ts: Date.now() }),
+    sanitizeForRtdb({
+      type: offer.type,
+      sdp: offer.sdp,
+      offerId: offerId || `${Date.now()}`,
+      ts: Date.now(),
+    }),
   );
 }
 
@@ -870,14 +890,14 @@ export function subscribeWebRtcOfferForListener(
   roomCode: string,
   turnKey: string,
   listenerUid: string,
-  cb: (offer: { type: RTCSdpType; sdp: string; ts: number } | null) => void,
+  cb: (offer: { type: RTCSdpType; sdp: string; offerId?: string; ts: number } | null) => void,
 ): Unsubscribe {
   return onValue(
     ref(rtdb, `rooms/${roomCode}/webrtc/${turnKey}/offers/${listenerUid}`),
     (snap) => {
       cb(
         snap.exists()
-          ? (snap.val() as { type: RTCSdpType; sdp: string; ts: number })
+          ? (snap.val() as { type: RTCSdpType; sdp: string; offerId?: string; ts: number })
           : null,
       );
     },
@@ -889,10 +909,16 @@ export async function publishWebRtcAnswer(
   turnKey: string,
   listenerUid: string,
   answer: RTCSessionDescriptionInit,
+  offerId?: string,
 ): Promise<void> {
   await set(
     ref(rtdb, `rooms/${roomCode}/webrtc/${turnKey}/answers/${listenerUid}`),
-    sanitizeForRtdb({ type: answer.type, sdp: answer.sdp, ts: Date.now() }),
+    sanitizeForRtdb({
+      type: answer.type,
+      sdp: answer.sdp,
+      offerId: offerId || `${Date.now()}`,
+      ts: Date.now(),
+    }),
   );
 }
 
@@ -900,14 +926,14 @@ export function subscribeWebRtcAnswerForSpeaker(
   roomCode: string,
   turnKey: string,
   listenerUid: string,
-  cb: (answer: { type: RTCSdpType; sdp: string; ts: number } | null) => void,
+  cb: (answer: { type: RTCSdpType; sdp: string; offerId?: string; ts: number } | null) => void,
 ): Unsubscribe {
   return onValue(
     ref(rtdb, `rooms/${roomCode}/webrtc/${turnKey}/answers/${listenerUid}`),
     (snap) => {
       cb(
         snap.exists()
-          ? (snap.val() as { type: RTCSdpType; sdp: string; ts: number })
+          ? (snap.val() as { type: RTCSdpType; sdp: string; offerId?: string; ts: number })
           : null,
       );
     },
@@ -919,24 +945,31 @@ export async function publishWebRtcCandidate(
   turnKey: string,
   channelKey: string,
   candidate: RTCIceCandidateInit,
+  offerId?: string,
 ): Promise<void> {
   const candRef = push(
     ref(rtdb, `rooms/${roomCode}/webrtc/${turnKey}/candidates/${channelKey}`),
   );
-  await set(candRef, sanitizeForRtdb(candidate));
+  await set(
+    candRef,
+    sanitizeForRtdb({
+      ...candidate,
+      ...(offerId ? { offerId } : {}),
+    }),
+  );
 }
 
 export function subscribeWebRtcCandidates(
   roomCode: string,
   turnKey: string,
   channelKey: string,
-  cb: (candidate: RTCIceCandidateInit) => void,
+  cb: (candidate: RTCIceCandidateInit & { offerId?: string }) => void,
 ): Unsubscribe {
   return onChildAdded(
     ref(rtdb, `rooms/${roomCode}/webrtc/${turnKey}/candidates/${channelKey}`),
     (snap) => {
       if (snap.exists()) {
-        cb(snap.val() as RTCIceCandidateInit);
+        cb(snap.val() as RTCIceCandidateInit & { offerId?: string });
       }
     },
   );
@@ -964,5 +997,19 @@ export function subscribeWebRtcListeners(
       return;
     }
     cb(Object.keys(snap.val() as Record<string, number>));
+  });
+}
+
+export function subscribeWebRtcListenerMap(
+  roomCode: string,
+  turnKey: string,
+  cb: (listeners: Record<string, number>) => void,
+): Unsubscribe {
+  return onValue(ref(rtdb, `rooms/${roomCode}/webrtc/${turnKey}/listeners`), (snap) => {
+    if (!snap.exists()) {
+      cb({});
+      return;
+    }
+    cb(snap.val() as Record<string, number>);
   });
 }

@@ -527,7 +527,7 @@ export function GameSetupScreen({
                       key={m}
                       type="button"
                       onClick={() => applyMode(m)}
-                      className={`min-h-[44px] px-3 rounded-xl text-xs font-semibold border transition-colors whitespace-nowrap ${
+                      className={`min-h-[44px] px-2.5 py-2 rounded-xl text-xs font-semibold border transition-colors text-center leading-tight min-w-0 ${
                         settings.gameMode === m
                           ? 'bg-[#3B82F6] border-[#3B82F6] text-white'
                           : 'bg-slate-50 dark:bg-[#0B0F17] border-slate-200 dark:border-slate-700 text-slate-700 dark:text-slate-300 hover:border-slate-400'

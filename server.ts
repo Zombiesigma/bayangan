@@ -2,6 +2,7 @@ import express from 'express';
 import dotenv from 'dotenv';
 import path from 'path';
 import fs from 'fs';
+import crypto from 'crypto';
 import { fileURLToPath } from 'url';
 import { GoogleGenAI } from '@google/genai';
 
@@ -72,10 +73,125 @@ async function startServer() {
   const app = express();
   app.use(express.json({ limit: '4mb' }));
 
+  const parseIceUrlList = (raw: string | undefined, allowedSchemes: string[]): string[] => {
+    if (!raw) return [];
+    return raw
+      .split(',')
+      .map((u) => u.trim())
+      .filter((u) => {
+        if (!u) return false;
+        const lower = u.toLowerCase();
+        return allowedSchemes.some((scheme) => lower.startsWith(`${scheme}:`));
+      });
+  };
+
+  const hasTurnEnvConfig = () => {
+    const turnUrls = parseIceUrlList(process.env.TURN_URLS, ['turn', 'turns']);
+    const hasSecret = Boolean(process.env.TURN_SECRET?.trim());
+    const hasStatic = Boolean(
+      process.env.TURN_USERNAME?.trim() && process.env.TURN_CREDENTIAL?.trim(),
+    );
+    return turnUrls.length > 0 && (hasSecret || hasStatic);
+  };
+
   app.get('/api/health', (_req, res) => {
     res.json({
       ok: true,
       hasGeminiKey: Boolean(process.env.GEMINI_API_KEY),
+      hasTurnConfig: hasTurnEnvConfig(),
+    });
+  });
+
+  // Ephemeral WebRTC ICE / TURN configuration (never exposes TURN_SECRET to frontend)
+  app.post('/api/webrtc-ice-config', (req, res) => {
+    res.setHeader('Cache-Control', 'no-store, private');
+
+    const rawRoomCode =
+      typeof req.body?.roomCode === 'string' ? req.body.roomCode.trim().toUpperCase() : '';
+    const rawUid = typeof req.body?.uid === 'string' ? req.body.uid.trim() : '';
+
+    if (!/^[A-Z0-9]{6}$/.test(rawRoomCode)) {
+      res.status(400).json({ error: 'Kode ruang tidak valid.' });
+      return;
+    }
+    if (!rawUid || rawUid.length > 128 || !/^[A-Za-z0-9_-]+$/.test(rawUid)) {
+      res.status(400).json({ error: 'Identitas pengguna tidak valid.' });
+      return;
+    }
+
+    const defaultStun = [
+      'stun:stun.l.google.com:19302',
+      'stun:stun1.l.google.com:19302',
+      'stun:stun2.l.google.com:19302',
+    ];
+    const configuredStun = parseIceUrlList(process.env.STUN_URLS, ['stun', 'stuns']);
+    const stunUrls = configuredStun.length > 0 ? configuredStun : defaultStun;
+
+    const iceServers: Array<{
+      urls: string | string[];
+      username?: string;
+      credential?: string;
+    }> = [{ urls: stunUrls }];
+
+    const turnUrls = parseIceUrlList(process.env.TURN_URLS, ['turn', 'turns']);
+    const turnSecret = process.env.TURN_SECRET?.trim() || '';
+    const staticUser = process.env.TURN_USERNAME?.trim() || '';
+    const staticCred = process.env.TURN_CREDENTIAL?.trim() || '';
+
+    const rawTtl = Number(process.env.TURN_TTL_SEC);
+    const ttlSec =
+      Number.isFinite(rawTtl) && rawTtl >= 300 && rawTtl <= 86400 ? Math.floor(rawTtl) : 3600;
+
+    let turnConfigured = false;
+    let turnMode: 'ephemeral_hmac' | 'static_env' | 'unconfigured' = 'unconfigured';
+    let expiresAt: number | null = null;
+    const transports = { udp: false, tcp: false, tls: false };
+
+    if (turnUrls.length > 0 && (turnSecret || (staticUser && staticCred))) {
+      for (const u of turnUrls) {
+        const lower = u.toLowerCase();
+        if (lower.startsWith('turns:')) transports.tls = true;
+        if (lower.includes('transport=tcp')) transports.tcp = true;
+        else if (lower.startsWith('turn:')) transports.udp = true;
+      }
+
+      if (turnSecret) {
+        // RFC 5766 / Coturn `use-auth-secret` time-limited HMAC-SHA1 credential
+        const expiryEpoch = Math.floor(Date.now() / 1000) + ttlSec;
+        const safeUidTag = rawUid.slice(0, 12);
+        const ephemeralUsername = `${expiryEpoch}:${rawRoomCode}:${safeUidTag}`;
+        const ephemeralCredential = crypto
+          .createHmac('sha1', turnSecret)
+          .update(ephemeralUsername)
+          .digest('base64');
+
+        iceServers.push({
+          urls: turnUrls,
+          username: ephemeralUsername,
+          credential: ephemeralCredential,
+        });
+        turnConfigured = true;
+        turnMode = 'ephemeral_hmac';
+        expiresAt = expiryEpoch * 1000;
+      } else {
+        iceServers.push({
+          urls: turnUrls,
+          username: staticUser,
+          credential: staticCred,
+        });
+        turnConfigured = true;
+        turnMode = 'static_env';
+        expiresAt = Date.now() + ttlSec * 1000;
+      }
+    }
+
+    res.json({
+      iceServers,
+      turnConfigured,
+      turnMode,
+      transports,
+      expiresAt,
+      ttlSec,
     });
   });
 

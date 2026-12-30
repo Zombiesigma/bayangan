@@ -1160,34 +1160,34 @@ export function OnlineRoomScreen({
         {/* ---------------- PHASE 0: LOBBY ---------------- */}
         {room.state.phase === 'LOBBY' && (
           <div className="grid grid-cols-1 md:grid-cols-12 gap-6 items-start">
-            <div className="md:col-span-5 rounded-2xl bg-white dark:bg-[#111827] border border-slate-200 dark:border-slate-800 p-6 text-center space-y-4">
+            <div className="md:col-span-5 rounded-2xl bg-white dark:bg-[#111827] border border-slate-200 dark:border-slate-800 p-4 sm:p-6 text-center space-y-4">
               <div className="inline-flex items-center gap-1.5 text-xs text-slate-500 dark:text-slate-400">
-                <QrCode className="w-4 h-4" />
+                <QrCode className="w-4 h-4 shrink-0" />
                 <span>Pindai atau bagikan kode ruang</span>
               </div>
               {qrDataUrl && (
                 <img
                   src={qrDataUrl}
                   alt={`QR Code Ruang ${activeCode}`}
-                  className="mx-auto w-48 h-48 rounded-xl bg-white p-2 border border-slate-200"
+                  className="mx-auto w-44 h-44 sm:w-48 sm:h-48 max-w-full aspect-square rounded-xl bg-white p-2 border border-slate-200"
                 />
               )}
-              <p className="font-mono text-3xl font-bold tracking-[0.26em] text-slate-900 dark:text-white">
+              <p className="font-mono text-2xl sm:text-3xl font-bold tracking-[0.2em] sm:tracking-[0.26em] text-slate-900 dark:text-white break-all">
                 {activeCode}
               </p>
               <div className="grid grid-cols-2 gap-2">
                 <button
                   type="button"
                   onClick={() => void handleCopy(activeCode, 'code')}
-                  className="min-h-[42px] px-3 rounded-xl bg-slate-100 dark:bg-slate-800 text-xs font-semibold text-slate-700 dark:text-slate-200 flex items-center justify-center gap-1.5"
+                  className="min-h-[42px] px-2 sm:px-3 rounded-xl bg-slate-100 dark:bg-slate-800 text-[11px] sm:text-xs font-semibold text-slate-700 dark:text-slate-200 flex items-center justify-center gap-1.5 min-w-0"
                 >
-                  {copiedCode ? <Check className="w-3.5 h-3.5 text-[#10B981]" /> : <Copy className="w-3.5 h-3.5" />}
-                  <span>{copiedCode ? 'Disalin' : 'Salin Kode'}</span>
+                  {copiedCode ? <Check className="w-3.5 h-3.5 text-[#10B981] shrink-0" /> : <Copy className="w-3.5 h-3.5 shrink-0" />}
+                  <span className="truncate">{copiedCode ? 'Disalin' : 'Salin Kode'}</span>
                 </button>
                 <button
                   type="button"
                   onClick={() => void handleCopy(joinUrl, 'link')}
-                  className="min-h-[42px] px-3 rounded-xl bg-slate-100 dark:bg-slate-800 text-xs font-semibold text-slate-700 dark:text-slate-200 flex items-center justify-center gap-1.5"
+                  className="min-h-[42px] px-2 sm:px-3 rounded-xl bg-slate-100 dark:bg-slate-800 text-[11px] sm:text-xs font-semibold text-slate-700 dark:text-slate-200 flex items-center justify-center gap-1.5 min-w-0"
                 >
                   {copiedLink ? <Check className="w-3.5 h-3.5 text-[#10B981]" /> : <Link2 className="w-3.5 h-3.5" />}
                   <span>{copiedLink ? 'Disalin' : 'Salin Link'}</span>

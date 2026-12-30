@@ -272,7 +272,7 @@ export function StudioAIScreen({
                 <span className="block text-xs font-medium text-slate-600 dark:text-slate-300 mb-2">
                   Rasio Aspek
                 </span>
-                <div className="grid grid-cols-4 gap-2">
+                <div className="grid grid-cols-2 sm:grid-cols-4 gap-2">
                   {ASPECT_RATIOS.map((ar) => (
                     <button
                       key={ar}
@@ -281,7 +281,7 @@ export function StudioAIScreen({
                         playClick();
                         setAspectRatio(ar);
                       }}
-                      className={`min-h-[44px] rounded-xl font-mono text-xs font-semibold border transition-colors ${
+                      className={`min-h-[44px] px-2 rounded-xl font-mono text-xs font-semibold border transition-colors ${
                         aspectRatio === ar
                           ? 'bg-[#8B5CF6] border-[#8B5CF6] text-white'
                           : 'bg-slate-50 dark:bg-[#0B0F17] border-slate-200 dark:border-slate-700 text-slate-700 dark:text-slate-300'

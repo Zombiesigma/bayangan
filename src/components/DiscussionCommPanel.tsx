@@ -1,18 +1,23 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import {
+  Activity,
   AlertCircle,
+  ChevronDown,
+  ChevronUp,
   Headphones,
   Loader2,
   MessageSquare,
   Mic,
   MicOff,
   Radio,
+  RefreshCw,
   Repeat2,
   Send,
   Volume2,
   VolumeX,
 } from 'lucide-react';
 import {
+  clearWebRtcPeerSignaling,
   getFirebaseErrorMessage,
   publishWebRtcAnswer,
   publishWebRtcCandidate,
@@ -25,10 +30,17 @@ import {
   subscribeOnlineRepeatRequests,
   subscribeWebRtcAnswerForSpeaker,
   subscribeWebRtcCandidates,
-  subscribeWebRtcListeners,
+  subscribeWebRtcListenerMap,
   subscribeWebRtcOfferForListener,
   subscribeWebRtcSpeakerState,
 } from '../firebase/database';
+import {
+  buildRtcConfiguration,
+  fetchWebRtcIceConfig,
+  readPeerDiagnostics,
+  type SelectedCandidateStats,
+  type WebRtcIceConfigResponse,
+} from '../utils/webrtcConfig';
 import type {
   DiscussionCommMode,
   OnlineClueMessage,
@@ -37,15 +49,45 @@ import type {
 } from '../types/game';
 import { playClick, playError, playToggle } from '../utils/audio';
 
-const RTC_CONFIG: RTCConfiguration = {
-  iceServers: [
-    { urls: 'stun:stun.l.google.com:19302' },
-    { urls: 'stun:stun1.l.google.com:19302' },
-    { urls: 'stun:stun2.l.google.com:19302' },
-  ],
-};
-
 const MAX_REPEAT_REQUESTS = 2;
+const MAX_RECONNECT_ATTEMPTS = 3;
+const CONNECT_TIMEOUT_MS = 12_000;
+
+interface DiagnosticsState {
+  iceGatheringState: string;
+  iceConnectionState: string;
+  peerConnectionState: string;
+  candidateType: SelectedCandidateStats['candidateType'];
+  remoteCandidateType: SelectedCandidateStats['remoteCandidateType'];
+  protocol: string;
+  rttMs: number | null;
+  bytesTransferred: number;
+  audioFlowing: boolean;
+  turnConfigured: boolean;
+  turnMode: WebRtcIceConfigResponse['turnMode'];
+  transports: { udp: boolean; tcp: boolean; tls: boolean };
+  reconnectAttempts: number;
+  signalingStatus: 'idle' | 'ready' | 'reconnecting' | 'error';
+  lastEvent: string;
+}
+
+const INITIAL_DIAG: DiagnosticsState = {
+  iceGatheringState: 'new',
+  iceConnectionState: 'new',
+  peerConnectionState: 'new',
+  candidateType: 'unknown',
+  remoteCandidateType: 'unknown',
+  protocol: '-',
+  rttMs: null,
+  bytesTransferred: 0,
+  audioFlowing: false,
+  turnConfigured: false,
+  turnMode: 'unconfigured',
+  transports: { udp: false, tcp: false, tls: false },
+  reconnectAttempts: 0,
+  signalingStatus: 'idle',
+  lastEvent: 'Menunggu sesi suara',
+};
 
 interface DiscussionCommPanelProps {
   roomCode: string;
@@ -79,8 +121,8 @@ export function DiscussionCommPanel({
 
   // Tab: local user can view either tab; Host can also sync default room mode
   const [activeTab, setActiveTab] = useState<DiscussionCommMode>(defaultCommMode);
+  const [diagOpen, setDiagOpen] = useState(false);
 
-  // Sync local tab when Host changes room default mode
   useEffect(() => {
     setActiveTab(defaultCommMode);
   }, [defaultCommMode]);
@@ -99,6 +141,7 @@ export function DiscussionCommPanel({
   const lastAlertTsRef = useRef<number>(0);
 
   // --- WebRTC Voice State ---
+  const [iceConfig, setIceConfig] = useState<WebRtcIceConfigResponse | null>(null);
   const [speakerActive, setSpeakerActive] = useState(false);
   const [micActive, setMicActive] = useState(false);
   const [micMuted, setMicMuted] = useState(false);
@@ -106,26 +149,71 @@ export function DiscussionCommPanel({
   const [micLevel, setMicLevel] = useState(0);
   const [connectedListenerCount, setConnectedListenerCount] = useState(0);
   const [listenerConnState, setListenerConnState] = useState<
-    'waiting' | 'connecting' | 'connected' | 'muted' | 'error'
+    'waiting' | 'connecting' | 'connected' | 'reconnecting' | 'error'
   >('waiting');
   const [audioBlocked, setAudioBlocked] = useState(false);
   const [speakerDeafened, setSpeakerDeafened] = useState(false);
+  const [diag, setDiag] = useState<DiagnosticsState>(INITIAL_DIAG);
+
   const speakerDeafenedRef = useRef(false);
   useEffect(() => {
     speakerDeafenedRef.current = speakerDeafened;
   }, [speakerDeafened]);
 
-  // Refs for WebRTC cleanup
+  // Refs for WebRTC lifecycle & anti-duplication
   const localStreamRef = useRef<MediaStream | null>(null);
-  const speakerPeersRef = useRef<Map<string, RTCPeerConnection>>(new Map());
+  const iceConfigRef = useRef<WebRtcIceConfigResponse | null>(null);
+  const speakerPeersRef = useRef<
+    Map<
+      string,
+      {
+        pc: RTCPeerConnection;
+        offerId: string;
+        seenCandidates: Set<string>;
+        pendingIce: RTCIceCandidateInit[];
+        reconnectCount: number;
+        lastListenerTs: number;
+        relayOnly: boolean;
+      }
+    >
+  >(new Map());
   const speakerUnsubsRef = useRef<Map<string, Array<() => void>>>(new Map());
+  const speakerTimersRef = useRef<Map<string, number>>(new Map());
+
   const listenerPeerRef = useRef<RTCPeerConnection | null>(null);
+  const listenerOfferIdRef = useRef<string | null>(null);
+  const listenerSeenCandidatesRef = useRef<Set<string>>(new Set());
+  const pendingListenerIceRef = useRef<RTCIceCandidateInit[]>([]);
+  const listenerReconnectRef = useRef<number>(0);
+  const listenerTimeoutRef = useRef<number | null>(null);
+  const listenerRetryTimerRef = useRef<number | null>(null);
+
   const remoteAudioRef = useRef<HTMLAudioElement | null>(null);
   const remoteStreamRef = useRef<MediaStream | null>(null);
   const audioCtxRef = useRef<AudioContext | null>(null);
   const levelRafRef = useRef<number | null>(null);
-  const listenerOfferTsRef = useRef<number>(0);
-  const pendingListenerIceRef = useRef<RTCIceCandidateInit[]>([]);
+
+  // Fetch backend ICE/TURN config (cached until 5m before TTL expiry)
+  useEffect(() => {
+    let active = true;
+    void fetchWebRtcIceConfig(roomCode, myUid).then((cfg) => {
+      if (!active) return;
+      iceConfigRef.current = cfg;
+      setIceConfig(cfg);
+      setDiag((d) => ({
+        ...d,
+        turnConfigured: cfg.turnConfigured,
+        turnMode: cfg.turnMode,
+        transports: cfg.transports,
+        lastEvent: cfg.turnConfigured
+          ? 'Konfigurasi TURN/STUN siap'
+          : 'Mode STUN saja (TURN belum diatur di server)',
+      }));
+    });
+    return () => {
+      active = false;
+    };
+  }, [roomCode, myUid]);
 
   // Reset UI states cleanly on speaker turn change
   useEffect(() => {
@@ -133,11 +221,20 @@ export function DiscussionCommPanel({
     setClueInput('');
     setDismissedRepeatTs(0);
     lastAlertTsRef.current = 0;
-    listenerOfferTsRef.current = 0;
+    listenerOfferIdRef.current = null;
+    listenerSeenCandidatesRef.current.clear();
     pendingListenerIceRef.current = [];
-  }, [turnKey]);
+    listenerReconnectRef.current = 0;
+    setDiag((d) => ({
+      ...INITIAL_DIAG,
+      turnConfigured: d.turnConfigured,
+      turnMode: d.turnMode,
+      transports: d.transports,
+      lastEvent: `Giliran baru: ${currentSpeaker.name}`,
+    }));
+  }, [turnKey, currentSpeaker.name]);
 
-  // Subscribe to Clue Chat messages for the whole room
+  // Subscribe to Clue Chat messages
   useEffect(() => {
     const unsub = subscribeOnlineClues(roomCode, (list) => {
       setClues(list);
@@ -145,7 +242,6 @@ export function DiscussionCommPanel({
     return () => unsub();
   }, [roomCode]);
 
-  // Auto-scroll clue chat to newest message
   useEffect(() => {
     chatEndRef.current?.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
   }, [clues.length, activeTab]);
@@ -175,7 +271,33 @@ export function DiscussionCommPanel({
     return () => unsub();
   }, [roomCode, turnKey, isSpeaker]);
 
-  // Helper: teardown speaker broadcast completely
+  // Safe speaker peer teardown helper
+  const closeSpeakerPeer = useMemo(
+    () => (listenerUid: string) => {
+      const timer = speakerTimersRef.current.get(listenerUid);
+      if (timer) {
+        window.clearTimeout(timer);
+        speakerTimersRef.current.delete(listenerUid);
+      }
+      const unsubs = speakerUnsubsRef.current.get(listenerUid);
+      if (unsubs) {
+        unsubs.forEach((fn) => fn());
+        speakerUnsubsRef.current.delete(listenerUid);
+      }
+      const entry = speakerPeersRef.current.get(listenerUid);
+      if (entry) {
+        try {
+          entry.pc.close();
+        } catch {
+          // Ignore close errors
+        }
+        speakerPeersRef.current.delete(listenerUid);
+      }
+    },
+    [],
+  );
+
+  // Full speaker broadcast teardown
   const stopSpeakerBroadcast = useMemo(
     () => (updateDb = true) => {
       if (levelRafRef.current !== null) {
@@ -186,38 +308,30 @@ export function DiscussionCommPanel({
         void audioCtxRef.current.close().catch(() => {});
         audioCtxRef.current = null;
       }
-      speakerUnsubsRef.current.forEach((unsubs) => {
-        unsubs.forEach((fn) => fn());
+      Array.from(speakerPeersRef.current.keys()).forEach((uid) => {
+        closeSpeakerPeer(uid);
       });
-      speakerUnsubsRef.current.clear();
-
-      speakerPeersRef.current.forEach((pc) => {
-        try {
-          pc.close();
-        } catch {
-          // Ignore close errors
-        }
-      });
-      speakerPeersRef.current.clear();
-
       if (localStreamRef.current) {
         localStreamRef.current.getTracks().forEach((t) => t.stop());
         localStreamRef.current = null;
       }
-
       setMicActive(false);
       setMicMuted(false);
       setMicLevel(0);
       setConnectedListenerCount(0);
-
+      setDiag((d) => ({
+        ...d,
+        peerConnectionState: 'closed',
+        audioFlowing: false,
+        lastEvent: 'Mikrofon dihentikan',
+      }));
       if (updateDb) {
         void publishWebRtcSessionState(roomCode, turnKey, myUid, false).catch(() => {});
       }
     },
-    [roomCode, turnKey, myUid],
+    [closeSpeakerPeer, roomCode, turnKey, myUid],
   );
 
-  // Stop speaker broadcast when leaving turn or unmounting
   useEffect(() => {
     return () => {
       if (isSpeaker) {
@@ -226,7 +340,7 @@ export function DiscussionCommPanel({
     };
   }, [isSpeaker, stopSpeakerBroadcast]);
 
-  // Subscribe to WebRTC speaker active state for listeners
+  // Subscribe to speaker active state
   useEffect(() => {
     const unsub = subscribeWebRtcSpeakerState(roomCode, turnKey, (state) => {
       const isActive = Boolean(state && state.active && state.uid === currentSpeaker.uid);
@@ -257,17 +371,16 @@ export function DiscussionCommPanel({
         analyser.getByteFrequencyData(data);
         let sum = 0;
         for (let i = 0; i < data.length; i++) sum += data[i];
-        const avg = sum / data.length;
-        setMicLevel(Math.min(1, avg / 55));
+        setMicLevel(Math.min(1, sum / data.length / 55));
         levelRafRef.current = requestAnimationFrame(tick);
       };
       tick();
     } catch {
-      // Meter is optional decoration; skip cleanly
+      // Optional visual meter
     }
   };
 
-  // Start Speaker WebRTC Broadcast (Strict: ONLY active speaker calls this!)
+  // Start Speaker WebRTC Broadcast (Strict: ONLY active speaker!)
   const handleStartSpeakerMic = async () => {
     if (!isSpeaker || micActive || micStarting) return;
     playClick();
@@ -277,9 +390,14 @@ export function DiscussionCommPanel({
     try {
       if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
         throw new Error(
-          'Browser ini tidak mendukung akses mikrofon WebRTC. Gunakan Mode Chat Petunjuk sebagai alternatif.',
+          'Browser ini tidak mendukung akses mikrofon WebRTC. Gunakan Mode Chat Petunjuk.',
         );
       }
+
+      // Refresh ICE/TURN config right before broadcasting
+      const cfg = await fetchWebRtcIceConfig(roomCode, myUid);
+      iceConfigRef.current = cfg;
+      setIceConfig(cfg);
 
       const stream = await navigator.mediaDevices.getUserMedia({
         audio: {
@@ -294,16 +412,25 @@ export function DiscussionCommPanel({
       setMicActive(true);
       setMicMuted(false);
       startAudioMeter(stream);
+      setDiag((d) => ({
+        ...d,
+        turnConfigured: cfg.turnConfigured,
+        turnMode: cfg.turnMode,
+        transports: cfg.transports,
+        signalingStatus: 'ready',
+        lastEvent: 'Mikrofon aktif, menunggu pendengar',
+      }));
 
       await publishWebRtcSessionState(roomCode, turnKey, myUid, true);
     } catch (err) {
       const msg =
         err instanceof Error && err.name === 'NotAllowedError'
-          ? 'Izin mikrofon ditolak. Aktifkan izin mikrofon di browser atau gunakan Mode Chat Petunjuk.'
+          ? 'Izin mikrofon ditolak. Aktifkan izin mikrofon di browser atau gunakan Mode Chat.'
           : err instanceof Error && err.name === 'NotFoundError'
-            ? 'Mikrofon tidak ditemukan di perangkat ini. Gunakan Mode Chat Petunjuk.'
+            ? 'Mikrofon tidak ditemukan di perangkat ini. Gunakan Mode Chat.'
             : getFirebaseErrorMessage(err);
       setCommError(msg);
+      setDiag((d) => ({ ...d, signalingStatus: 'error', lastEvent: 'Gagal membuka mikrofon' }));
       playError();
       stopSpeakerBroadcast(false);
     } finally {
@@ -311,7 +438,7 @@ export function DiscussionCommPanel({
     }
   };
 
-  // Toggle Speaker Mute (keep peer connections alive!)
+  // Toggle Speaker Mute (keeps RTCPeerConnection alive!)
   const handleToggleSpeakerMute = () => {
     if (!isSpeaker || !localStreamRef.current) return;
     const nextMuted = !micMuted;
@@ -322,13 +449,13 @@ export function DiscussionCommPanel({
     setMicMuted(nextMuted);
   };
 
-  // Speaker Peer Manager: automatically connects to every listener joining this turn
+  // Speaker Peer Manager: versioned offers, deduplicated ICE, relay fallback, bounded ICE restart
   useEffect(() => {
     if (!isSpeaker || !micActive || !localStreamRef.current) return;
 
     const updateConnectedCount = () => {
       let count = 0;
-      speakerPeersRef.current.forEach((pc) => {
+      speakerPeersRef.current.forEach(({ pc }) => {
         if (pc.connectionState === 'connected' || pc.iceConnectionState === 'connected') {
           count += 1;
         }
@@ -336,41 +463,141 @@ export function DiscussionCommPanel({
       setConnectedListenerCount(count);
     };
 
-    const connectToListener = async (listenerUid: string) => {
+    const connectToListener = async (
+      listenerUid: string,
+      listenerTs: number,
+      forceIceRestart = false,
+      retryAttempt = 0,
+    ) => {
       if (listenerUid === myUid) return;
-      if (speakerPeersRef.current.has(listenerUid)) return;
       const stream = localStreamRef.current;
       if (!stream) return;
 
-      const pc = new RTCPeerConnection(RTC_CONFIG);
-      speakerPeersRef.current.set(listenerUid, pc);
+      const existing = speakerPeersRef.current.get(listenerUid);
+      if (existing && !forceIceRestart && existing.lastListenerTs === listenerTs) {
+        return;
+      }
+
+      if (retryAttempt > MAX_RECONNECT_ATTEMPTS) {
+        setDiag((d) => ({
+          ...d,
+          signalingStatus: 'error',
+          lastEvent: 'Batas percobaan reconnect tercapai',
+        }));
+        return;
+      }
+
+      const prevCount = existing?.reconnectCount ?? 0;
+      const useRelayOnly = Boolean(
+        iceConfigRef.current?.turnConfigured && retryAttempt >= 2,
+      );
+
+      // Tear down old peer & stale signaling cleanly before creating new offer
+      if (existing) {
+        closeSpeakerPeer(listenerUid);
+        await clearWebRtcPeerSignaling(roomCode, turnKey, listenerUid);
+      }
+
+      const cfg =
+        iceConfigRef.current || (await fetchWebRtcIceConfig(roomCode, myUid));
+      iceConfigRef.current = cfg;
+
+      const offerId = `${Date.now()}_${Math.random().toString(36).slice(2, 7)}`;
+      const pc = new RTCPeerConnection(buildRtcConfiguration(cfg.iceServers, useRelayOnly));
+
+      const entry = {
+        pc,
+        offerId,
+        seenCandidates: new Set<string>(),
+        pendingIce: [] as RTCIceCandidateInit[],
+        reconnectCount: forceIceRestart ? Math.max(prevCount + 1, retryAttempt) : retryAttempt,
+        lastListenerTs: listenerTs,
+        relayOnly: useRelayOnly,
+      };
+      speakerPeersRef.current.set(listenerUid, entry);
 
       stream.getTracks().forEach((track) => {
         pc.addTrack(track, stream);
       });
 
-      const pendingIce: RTCIceCandidateInit[] = [];
+      const scheduleRetry = (reason: string) => {
+        if (speakerPeersRef.current.get(listenerUid)?.offerId !== offerId) return;
+        const nextAttempt = entry.reconnectCount + 1;
+        if (nextAttempt > MAX_RECONNECT_ATTEMPTS) {
+          setDiag((d) => ({
+            ...d,
+            signalingStatus: 'error',
+            reconnectAttempts: entry.reconnectCount,
+            lastEvent: `${reason} — batas retry habis`,
+          }));
+          return;
+        }
+        const delayMs = 1500 * Math.pow(2, nextAttempt - 1);
+        setDiag((d) => ({
+          ...d,
+          signalingStatus: 'reconnecting',
+          reconnectAttempts: nextAttempt,
+          lastEvent: `${reason} — mencoba ulang (${nextAttempt}/${MAX_RECONNECT_ATTEMPTS})`,
+        }));
+        const timer = window.setTimeout(() => {
+          void connectToListener(listenerUid, listenerTs, true, nextAttempt);
+        }, delayMs);
+        speakerTimersRef.current.set(listenerUid, timer);
+      };
+
+      pc.onicegatheringstatechange = () => {
+        setDiag((d) => ({ ...d, iceGatheringState: pc.iceGatheringState }));
+      };
 
       pc.onicecandidate = (evt) => {
-        if (evt.candidate) {
+        if (evt.candidate && speakerPeersRef.current.get(listenerUid)?.offerId === offerId) {
           void publishWebRtcCandidate(
             roomCode,
             turnKey,
             `s_${listenerUid}`,
             evt.candidate.toJSON(),
+            offerId,
           ).catch(() => {});
+        }
+      };
+
+      pc.oniceconnectionstatechange = () => {
+        updateConnectedCount();
+        setDiag((d) => ({ ...d, iceConnectionState: pc.iceConnectionState }));
+        if (pc.iceConnectionState === 'failed') {
+          scheduleRetry('ICE gagal (jaringan berbeda)');
         }
       };
 
       pc.onconnectionstatechange = () => {
         updateConnectedCount();
-        if (pc.connectionState === 'failed' || pc.connectionState === 'closed') {
-          // Clean up failed peer so retry is possible
-          if (speakerPeersRef.current.get(listenerUid) === pc) {
-            speakerPeersRef.current.delete(listenerUid);
-          }
+        setDiag((d) => ({
+          ...d,
+          peerConnectionState: pc.connectionState,
+          signalingStatus: pc.connectionState === 'connected' ? 'ready' : d.signalingStatus,
+          lastEvent:
+            pc.connectionState === 'connected'
+              ? useRelayOnly
+                ? 'Terhubung via relay TURN'
+                : 'Peer terhubung'
+              : pc.connectionState,
+        }));
+        if (pc.connectionState === 'failed') {
+          scheduleRetry('Koneksi peer terputus');
         }
       };
+
+      // Connection timeout guard so speaker doesn't hang forever
+      const timeoutId = window.setTimeout(() => {
+        if (
+          speakerPeersRef.current.get(listenerUid)?.offerId === offerId &&
+          pc.connectionState !== 'connected' &&
+          pc.iceConnectionState !== 'connected'
+        ) {
+          scheduleRetry('Timeout negosiasi');
+        }
+      }, CONNECT_TIMEOUT_MS);
+      speakerTimersRef.current.set(listenerUid, timeoutId);
 
       const unsubAnswer = subscribeWebRtcAnswerForSpeaker(
         roomCode,
@@ -378,12 +605,13 @@ export function DiscussionCommPanel({
         listenerUid,
         (answer) => {
           if (!answer || pc.signalingState === 'closed') return;
+          if (answer.offerId && answer.offerId !== offerId) return; // Ignore stale answer
           if (pc.currentRemoteDescription) return;
           void pc
             .setRemoteDescription(new RTCSessionDescription({ type: answer.type, sdp: answer.sdp }))
             .then(() => {
-              while (pendingIce.length > 0) {
-                const cand = pendingIce.shift();
+              while (entry.pendingIce.length > 0) {
+                const cand = entry.pendingIce.shift();
                 if (cand) void pc.addIceCandidate(new RTCIceCandidate(cand)).catch(() => {});
               }
             })
@@ -397,10 +625,15 @@ export function DiscussionCommPanel({
         `l_${listenerUid}`,
         (cand) => {
           if (pc.signalingState === 'closed') return;
+          if (cand.offerId && cand.offerId !== offerId) return; // Ignore stale candidate
+          const key = `${cand.candidate || ''}|${cand.sdpMid || ''}|${cand.sdpMLineIndex ?? ''}`;
+          if (entry.seenCandidates.has(key)) return;
+          entry.seenCandidates.add(key);
+
           if (pc.remoteDescription) {
             void pc.addIceCandidate(new RTCIceCandidate(cand)).catch(() => {});
           } else {
-            pendingIce.push(cand);
+            entry.pendingIce.push(cand);
           }
         },
       );
@@ -408,24 +641,104 @@ export function DiscussionCommPanel({
       speakerUnsubsRef.current.set(listenerUid, [unsubAnswer, unsubCand]);
 
       try {
-        const offer = await pc.createOffer({ offerToReceiveAudio: false, offerToReceiveVideo: false });
+        const offer = await pc.createOffer({
+          offerToReceiveAudio: false,
+          offerToReceiveVideo: false,
+          iceRestart: forceIceRestart,
+        });
         await pc.setLocalDescription(offer);
-        await publishWebRtcOffer(roomCode, turnKey, listenerUid, offer);
+        await publishWebRtcOffer(roomCode, turnKey, listenerUid, offer, offerId);
+        setDiag((d) => ({
+          ...d,
+          signalingStatus: 'ready',
+          lastEvent: useRelayOnly ? 'Mengirim offer (TURN relay)' : 'Mengirim offer ke pendengar',
+        }));
       } catch {
-        // Ignore offer failure on quick turn transition
+        scheduleRetry('Gagal membuat offer');
       }
     };
 
-    const unsubListeners = subscribeWebRtcListeners(roomCode, turnKey, (listenerUids) => {
-      listenerUids.forEach((uid) => {
-        void connectToListener(uid);
+    const unsubListeners = subscribeWebRtcListenerMap(roomCode, turnKey, (listenerMap) => {
+      Object.entries(listenerMap).forEach(([uid, ts]) => {
+        const current = speakerPeersRef.current.get(uid);
+        if (!current) {
+          void connectToListener(uid, ts, false, 0);
+        } else if (ts > current.lastListenerTs) {
+          // Listener requested reconnect (e.g. switched Wi-Fi -> mobile data)
+          void connectToListener(uid, ts, true, Math.min(current.reconnectCount + 1, MAX_RECONNECT_ATTEMPTS));
+        }
       });
     });
 
+    // Detect speaker network switches (Wi-Fi <-> mobile data)
+    const handleSpeakerNetworkChange = () => {
+      if (!navigator.onLine) {
+        setDiag((d) => ({ ...d, lastEvent: 'Perangkat offline, menunggu jaringan...' }));
+        return;
+      }
+      speakerPeersRef.current.forEach((entry, uid) => {
+        if (entry.pc.connectionState !== 'connected') {
+          void connectToListener(uid, entry.lastListenerTs, true, 1);
+        }
+      });
+    };
+
+    window.addEventListener('online', handleSpeakerNetworkChange);
+    const navConn = (navigator as unknown as {
+      connection?: { addEventListener?: (e: string, cb: () => void) => void; removeEventListener?: (e: string, cb: () => void) => void };
+    }).connection;
+    navConn?.addEventListener?.('change', handleSpeakerNetworkChange);
+
+    // Periodic safe diagnostics polling on active speaker
+    const statsInterval = window.setInterval(() => {
+      const firstEntry = speakerPeersRef.current.values().next().value;
+      if (!firstEntry) return;
+      void readPeerDiagnostics(firstEntry.pc, 'send').then((stats) => {
+        setDiag((d) => ({
+          ...d,
+          iceGatheringState: firstEntry.pc.iceGatheringState,
+          iceConnectionState: firstEntry.pc.iceConnectionState,
+          peerConnectionState: firstEntry.pc.connectionState,
+          candidateType: stats.candidateType,
+          remoteCandidateType: stats.remoteCandidateType,
+          protocol: stats.protocol,
+          rttMs: stats.currentRoundTripTimeMs,
+          bytesTransferred: stats.bytesSent,
+          audioFlowing: stats.audioFlowing,
+        }));
+      });
+    }, 2000);
+
     return () => {
       unsubListeners();
+      window.removeEventListener('online', handleSpeakerNetworkChange);
+      navConn?.removeEventListener?.('change', handleSpeakerNetworkChange);
+      window.clearInterval(statsInterval);
     };
-  }, [isSpeaker, micActive, roomCode, turnKey, myUid]);
+  }, [isSpeaker, micActive, roomCode, turnKey, myUid, closeSpeakerPeer]);
+
+  // Manual listener reconnect trigger
+  const triggerListenerReconnect = (reason: string) => {
+    if (isSpeaker) return;
+    if (listenerReconnectRef.current >= MAX_RECONNECT_ATTEMPTS) {
+      setListenerConnState('error');
+      setDiag((d) => ({
+        ...d,
+        signalingStatus: 'error',
+        lastEvent: `${reason} — batas reconnect habis`,
+      }));
+      return;
+    }
+    listenerReconnectRef.current += 1;
+    setListenerConnState('reconnecting');
+    setDiag((d) => ({
+      ...d,
+      signalingStatus: 'reconnecting',
+      reconnectAttempts: listenerReconnectRef.current,
+      lastEvent: `${reason} — meminta koneksi ulang (${listenerReconnectRef.current}/${MAX_RECONNECT_ATTEMPTS})`,
+    }));
+    void publishWebRtcListenerJoin(roomCode, turnKey, myUid).catch(() => {});
+  };
 
   // Listener Receive-Only Peer: NEVER accesses microphone!
   useEffect(() => {
@@ -434,7 +747,19 @@ export function DiscussionCommPanel({
     let cancelled = false;
     void publishWebRtcListenerJoin(roomCode, turnKey, myUid).catch(() => {});
 
+    const clearTimers = () => {
+      if (listenerTimeoutRef.current) {
+        window.clearTimeout(listenerTimeoutRef.current);
+        listenerTimeoutRef.current = null;
+      }
+      if (listenerRetryTimerRef.current) {
+        window.clearTimeout(listenerRetryTimerRef.current);
+        listenerRetryTimerRef.current = null;
+      }
+    };
+
     const cleanupListenerPeer = () => {
+      clearTimers();
       if (listenerPeerRef.current) {
         try {
           listenerPeerRef.current.close();
@@ -448,6 +773,7 @@ export function DiscussionCommPanel({
       }
       remoteStreamRef.current = null;
       pendingListenerIceRef.current = [];
+      listenerSeenCandidatesRef.current.clear();
     };
 
     const unsubOffer = subscribeWebRtcOfferForListener(
@@ -456,70 +782,119 @@ export function DiscussionCommPanel({
       myUid,
       (offer) => {
         if (cancelled || !offer) return;
-        if (offer.ts === listenerOfferTsRef.current) return;
-        listenerOfferTsRef.current = offer.ts;
+        const incomingId = offer.offerId || String(offer.ts);
+        if (incomingId === listenerOfferIdRef.current) return;
+        listenerOfferIdRef.current = incomingId;
 
         cleanupListenerPeer();
         setListenerConnState('connecting');
 
-        const pc = new RTCPeerConnection(RTC_CONFIG);
-        listenerPeerRef.current = pc;
+        void (async () => {
+          const cfg =
+            iceConfigRef.current || (await fetchWebRtcIceConfig(roomCode, myUid));
+          if (cancelled || listenerOfferIdRef.current !== incomingId) return;
+          iceConfigRef.current = cfg;
 
-        pc.onicecandidate = (evt) => {
-          if (evt.candidate) {
-            void publishWebRtcCandidate(
-              roomCode,
-              turnKey,
-              `l_${myUid}`,
-              evt.candidate.toJSON(),
-            ).catch(() => {});
-          }
-        };
+          const pc = new RTCPeerConnection(buildRtcConfiguration(cfg.iceServers, false));
+          listenerPeerRef.current = pc;
 
-        pc.ontrack = (evt) => {
-          const stream = evt.streams[0];
-          if (!stream) return;
-          remoteStreamRef.current = stream;
-          if (remoteAudioRef.current) {
-            remoteAudioRef.current.srcObject = stream;
-            remoteAudioRef.current.muted = speakerDeafenedRef.current;
-            void remoteAudioRef.current
-              .play()
-              .then(() => {
-                setAudioBlocked(false);
-                setListenerConnState('connected');
-              })
-              .catch(() => {
-                setAudioBlocked(true);
-                setListenerConnState('connected');
-              });
-          }
-        };
+          pc.onicegatheringstatechange = () => {
+            setDiag((d) => ({ ...d, iceGatheringState: pc.iceGatheringState }));
+          };
 
-        pc.onconnectionstatechange = () => {
-          if (pc.connectionState === 'connected') {
-            setListenerConnState('connected');
-          } else if (pc.connectionState === 'failed') {
-            setListenerConnState('error');
-          } else if (pc.connectionState === 'disconnected') {
-            setListenerConnState('waiting');
-          }
-        };
+          pc.onicecandidate = (evt) => {
+            if (evt.candidate && listenerOfferIdRef.current === incomingId) {
+              void publishWebRtcCandidate(
+                roomCode,
+                turnKey,
+                `l_${myUid}`,
+                evt.candidate.toJSON(),
+                incomingId,
+              ).catch(() => {});
+            }
+          };
 
-        void pc
-          .setRemoteDescription(new RTCSessionDescription({ type: offer.type, sdp: offer.sdp }))
-          .then(async () => {
+          pc.ontrack = (evt) => {
+            const stream = evt.streams[0];
+            if (!stream) return;
+            remoteStreamRef.current = stream;
+            if (remoteAudioRef.current) {
+              remoteAudioRef.current.srcObject = stream;
+              remoteAudioRef.current.muted = speakerDeafenedRef.current;
+              void remoteAudioRef.current
+                .play()
+                .then(() => {
+                  setAudioBlocked(false);
+                  setListenerConnState('connected');
+                })
+                .catch(() => {
+                  setAudioBlocked(true);
+                  setListenerConnState('connected');
+                });
+            }
+          };
+
+          pc.oniceconnectionstatechange = () => {
+            setDiag((d) => ({ ...d, iceConnectionState: pc.iceConnectionState }));
+            if (pc.iceConnectionState === 'connected' || pc.iceConnectionState === 'completed') {
+              listenerReconnectRef.current = 0;
+              if (listenerTimeoutRef.current) {
+                window.clearTimeout(listenerTimeoutRef.current);
+                listenerTimeoutRef.current = null;
+              }
+            } else if (pc.iceConnectionState === 'failed') {
+              triggerListenerReconnect('Koneksi suara gagal (NAT/Firewall)');
+            }
+          };
+
+          pc.onconnectionstatechange = () => {
+            setDiag((d) => ({
+              ...d,
+              peerConnectionState: pc.connectionState,
+              signalingStatus: pc.connectionState === 'connected' ? 'ready' : d.signalingStatus,
+              lastEvent:
+                pc.connectionState === 'connected' ? 'Terhubung ke pembicara' : pc.connectionState,
+            }));
+            if (pc.connectionState === 'connected') {
+              setListenerConnState('connected');
+              listenerReconnectRef.current = 0;
+            } else if (pc.connectionState === 'failed') {
+              triggerListenerReconnect('Sambungan terputus');
+            }
+          };
+
+          // 12s connection timeout guard
+          listenerTimeoutRef.current = window.setTimeout(() => {
+            if (
+              !cancelled &&
+              listenerOfferIdRef.current === incomingId &&
+              pc.connectionState !== 'connected' &&
+              pc.iceConnectionState !== 'connected'
+            ) {
+              triggerListenerReconnect('Timeout menunggu audio');
+            }
+          }, CONNECT_TIMEOUT_MS);
+
+          try {
+            await pc.setRemoteDescription(
+              new RTCSessionDescription({ type: offer.type, sdp: offer.sdp }),
+            );
             while (pendingListenerIceRef.current.length > 0) {
               const cand = pendingListenerIceRef.current.shift();
               if (cand) await pc.addIceCandidate(new RTCIceCandidate(cand)).catch(() => {});
             }
             const answer = await pc.createAnswer();
             await pc.setLocalDescription(answer);
-            await publishWebRtcAnswer(roomCode, turnKey, myUid, answer);
-          })
-          .catch(() => {
-            if (!cancelled) setListenerConnState('error');
-          });
+            await publishWebRtcAnswer(roomCode, turnKey, myUid, answer, incomingId);
+            setDiag((d) => ({
+              ...d,
+              signalingStatus: 'ready',
+              lastEvent: 'Mengirim answer ke pembicara',
+            }));
+          } catch {
+            if (!cancelled) triggerListenerReconnect('Negosiasi SDP gagal');
+          }
+        })();
       },
     );
 
@@ -528,6 +903,13 @@ export function DiscussionCommPanel({
       turnKey,
       `s_${myUid}`,
       (cand) => {
+        if (cand.offerId && listenerOfferIdRef.current && cand.offerId !== listenerOfferIdRef.current) {
+          return;
+        }
+        const key = `${cand.candidate || ''}|${cand.sdpMid || ''}|${cand.sdpMLineIndex ?? ''}`;
+        if (listenerSeenCandidatesRef.current.has(key)) return;
+        listenerSeenCandidatesRef.current.add(key);
+
         const pc = listenerPeerRef.current;
         if (pc && pc.remoteDescription && pc.signalingState !== 'closed') {
           void pc.addIceCandidate(new RTCIceCandidate(cand)).catch(() => {});
@@ -537,15 +919,56 @@ export function DiscussionCommPanel({
       },
     );
 
+    // Network switching detection on listener (Wi-Fi <-> mobile data)
+    const handleListenerNetworkChange = () => {
+      if (!navigator.onLine) {
+        setDiag((d) => ({ ...d, lastEvent: 'Perangkat offline, menunggu sinyal...' }));
+        return;
+      }
+      if (listenerPeerRef.current?.connectionState !== 'connected') {
+        listenerRetryTimerRef.current = window.setTimeout(() => {
+          triggerListenerReconnect('Perpindahan jaringan terdeteksi');
+        }, 800);
+      }
+    };
+
+    window.addEventListener('online', handleListenerNetworkChange);
+    const navConn = (navigator as unknown as {
+      connection?: { addEventListener?: (e: string, cb: () => void) => void; removeEventListener?: (e: string, cb: () => void) => void };
+    }).connection;
+    navConn?.addEventListener?.('change', handleListenerNetworkChange);
+
+    // Periodic safe diagnostics polling on listener
+    const statsInterval = window.setInterval(() => {
+      const pc = listenerPeerRef.current;
+      if (!pc) return;
+      void readPeerDiagnostics(pc, 'receive').then((stats) => {
+        setDiag((d) => ({
+          ...d,
+          iceGatheringState: pc.iceGatheringState,
+          iceConnectionState: pc.iceConnectionState,
+          peerConnectionState: pc.connectionState,
+          candidateType: stats.candidateType,
+          remoteCandidateType: stats.remoteCandidateType,
+          protocol: stats.protocol,
+          rttMs: stats.currentRoundTripTimeMs,
+          bytesTransferred: stats.bytesReceived,
+          audioFlowing: stats.audioFlowing,
+        }));
+      });
+    }, 2000);
+
     return () => {
       cancelled = true;
       unsubOffer();
       unsubSpeakerCand();
+      window.removeEventListener('online', handleListenerNetworkChange);
+      navConn?.removeEventListener?.('change', handleListenerNetworkChange);
+      window.clearInterval(statsInterval);
       cleanupListenerPeer();
     };
   }, [isSpeaker, roomCode, turnKey, myUid]);
 
-  // Keep muted property synchronized on remote audio element
   useEffect(() => {
     if (remoteAudioRef.current) {
       remoteAudioRef.current.muted = speakerDeafened;
@@ -564,6 +987,15 @@ export function DiscussionCommPanel({
       .play()
       .then(() => setAudioBlocked(false))
       .catch(() => setAudioBlocked(true));
+  };
+
+  // Manual reset retry for listener
+  const handleManualListenerRetry = () => {
+    playClick();
+    listenerReconnectRef.current = 0;
+    listenerOfferIdRef.current = null;
+    setListenerConnState('reconnecting');
+    void publishWebRtcListenerJoin(roomCode, turnKey, myUid).catch(() => {});
   };
 
   // --- Send Clue Message (Strict: speaker only!) ---
@@ -603,13 +1035,7 @@ export function DiscussionCommPanel({
     setCommError(null);
     setRequestingRepeat(true);
     try {
-      await sendOnlineRepeatRequest(
-        roomCode,
-        turnKey,
-        myUid,
-        myName,
-        myRepeatCount + 1,
-      );
+      await sendOnlineRepeatRequest(roomCode, turnKey, myUid, myName, myRepeatCount + 1);
     } catch (err) {
       setCommError(getFirebaseErrorMessage(err));
       playError();
@@ -634,13 +1060,13 @@ export function DiscussionCommPanel({
   const currentTurnClues = clues.filter((c) => c.turnKey === turnKey);
 
   return (
-    <div className="rounded-2xl bg-white dark:bg-[#111827] border border-slate-200 dark:border-slate-800 p-4 sm:p-5 space-y-4">
-      {/* Hidden audio output element for listeners (receive-only WebRTC) */}
+    <div className="rounded-2xl bg-white dark:bg-[#111827] border border-slate-200 dark:border-slate-800 p-3.5 sm:p-5 space-y-4 min-w-0">
+      {/* Hidden receive-only audio output */}
       {!isSpeaker && <audio ref={remoteAudioRef} autoPlay playsInline className="hidden" />}
 
       {/* Mode Switcher Header */}
-      <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-2.5">
-        <div className="grid grid-cols-2 p-1 rounded-xl bg-slate-100 dark:bg-[#0B0F17] border border-slate-200 dark:border-slate-800">
+      <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-2.5 min-w-0">
+        <div className="grid grid-cols-2 p-1 rounded-xl bg-slate-100 dark:bg-[#0B0F17] border border-slate-200 dark:border-slate-800 w-full sm:w-auto">
           <button
             type="button"
             data-silent="true"
@@ -651,14 +1077,14 @@ export function DiscussionCommPanel({
                 onHostChangeDefaultCommMode('VOICE');
               }
             }}
-            className={`min-h-[40px] px-3 rounded-lg text-xs font-semibold flex items-center justify-center gap-1.5 transition-colors ${
+            className={`min-h-[40px] px-2.5 sm:px-3.5 rounded-lg text-[11px] sm:text-xs font-semibold flex items-center justify-center gap-1.5 transition-colors min-w-0 ${
               activeTab === 'VOICE'
                 ? 'bg-[#3B82F6] text-white'
                 : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-white'
             }`}
           >
-            <Radio className="w-3.5 h-3.5" />
-            <span>Suara (WebRTC)</span>
+            <Radio className="w-3.5 h-3.5 shrink-0" />
+            <span className="truncate">Suara</span>
           </button>
           <button
             type="button"
@@ -670,40 +1096,40 @@ export function DiscussionCommPanel({
                 onHostChangeDefaultCommMode('CHAT');
               }
             }}
-            className={`min-h-[40px] px-3 rounded-lg text-xs font-semibold flex items-center justify-center gap-1.5 transition-colors ${
+            className={`min-h-[40px] px-2.5 sm:px-3.5 rounded-lg text-[11px] sm:text-xs font-semibold flex items-center justify-center gap-1.5 transition-colors min-w-0 ${
               activeTab === 'CHAT'
                 ? 'bg-[#8B5CF6] text-white'
                 : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-white'
             }`}
           >
-            <MessageSquare className="w-3.5 h-3.5" />
-            <span>Chat ({clues.length})</span>
+            <MessageSquare className="w-3.5 h-3.5 shrink-0" />
+            <span className="truncate">Chat ({clues.length})</span>
           </button>
         </div>
 
-        <span className="text-[11px] text-slate-500 dark:text-slate-400 text-center sm:text-right">
+        <span className="text-[11px] text-slate-500 dark:text-slate-400 text-center sm:text-right break-words">
           {isSpeaker
             ? 'Hanya kamu yang bisa bicara/kirim petunjuk'
-            : `Mode pendengar · Mendengarkan ${currentSpeaker.name}`}
+            : `Pendengar · ${currentSpeaker.name}`}
         </span>
       </div>
 
-      {/* Prominent Repeat Request Banner (Speaker sees immediately!) */}
+      {/* Prominent Repeat Request Banner */}
       {latestRepeatList.length > 0 && (
         <div
           role="status"
-          className="rounded-xl bg-amber-500/12 border border-amber-500/40 p-3.5 flex items-start justify-between gap-3 animate-bayang-scale"
+          className="rounded-xl bg-amber-500/12 border border-amber-500/40 p-3 flex items-start justify-between gap-2.5 animate-bayang-scale"
         >
-          <div className="flex items-start gap-2.5 text-left">
+          <div className="flex items-start gap-2 text-left min-w-0">
             <Repeat2 className="w-4 h-4 text-amber-500 shrink-0 mt-0.5" />
-            <div className="text-xs sm:text-sm text-amber-800 dark:text-amber-200 space-y-0.5">
-              <p className="font-semibold">
-                {latestRepeatList[0].requesterName} meminta pengulangan kata! (
+            <div className="text-xs text-amber-800 dark:text-amber-200 space-y-0.5 min-w-0">
+              <p className="font-semibold break-words">
+                {latestRepeatList[0].requesterName} meminta pengulangan! (
                 {latestRepeatList[0].count}/{MAX_REPEAT_REQUESTS})
               </p>
-              <p className="text-[11px] sm:text-xs text-amber-700/80 dark:text-amber-300/80">
+              <p className="text-[11px] text-amber-700/80 dark:text-amber-300/80">
                 {isSpeaker
-                  ? `Ulangi petunjukmu sekarang agar ${latestRepeatList[0].requesterName} bisa mendengarnya jelas.`
+                  ? `Ulangi petunjukmu sekarang untuk ${latestRepeatList[0].requesterName}.`
                   : `Menunggu ${currentSpeaker.name} mengulang petunjuknya...`}
               </p>
             </div>
@@ -715,7 +1141,7 @@ export function DiscussionCommPanel({
                 playClick();
                 setDismissedRepeatTs(latestOverallRepeatTs);
               }}
-              className="text-xs font-semibold text-amber-700 dark:text-amber-300 underline shrink-0"
+              className="text-xs font-semibold text-amber-700 dark:text-amber-300 underline shrink-0 min-h-[32px] px-1"
             >
               Oke
             </button>
@@ -729,18 +1155,28 @@ export function DiscussionCommPanel({
           className="rounded-xl bg-rose-500/10 border border-rose-500/30 p-3 flex items-start gap-2 text-xs text-rose-700 dark:text-rose-300"
         >
           <AlertCircle className="w-4 h-4 shrink-0 mt-0.5" />
-          <span>{commError}</span>
+          <span className="break-words min-w-0">{commError}</span>
         </div>
       )}
 
       {/* ---------------- TAB 1: VOICE MODE (WEBRTC SPEAKER -> LISTENERS) ---------------- */}
       {activeTab === 'VOICE' && (
-        <div className="space-y-4">
+        <div className="space-y-3.5">
+          {/* Honest notice when TURN relay is not yet configured on server */}
+          {iceConfig && !iceConfig.turnConfigured && (
+            <div className="rounded-xl bg-amber-500/10 border border-amber-500/30 p-3 flex items-start gap-2 text-[11px] sm:text-xs text-amber-800 dark:text-amber-200">
+              <AlertCircle className="w-4 h-4 text-amber-500 shrink-0 mt-0.5" />
+              <p className="leading-relaxed break-words min-w-0">
+                Server TURN belum dikonfigurasi pada environment. Koneksi pada Wi-Fi yang sama biasanya berhasil, namun beda jaringan (Wi-Fi ↔ data seluler) memerlukan server TURN agar suara stabil.
+              </p>
+            </div>
+          )}
+
           {isSpeaker ? (
-            <div className="rounded-2xl bg-slate-50 dark:bg-[#0B0F17] border border-slate-200 dark:border-slate-800 p-4 sm:p-5 text-center space-y-4">
+            <div className="rounded-2xl bg-slate-50 dark:bg-[#0B0F17] border border-slate-200 dark:border-slate-800 p-4 text-center space-y-3.5">
               <div className="flex flex-col items-center gap-2">
                 <div
-                  className={`w-16 h-16 rounded-2xl flex items-center justify-center transition-all ${
+                  className={`w-14 h-14 sm:w-16 sm:h-16 rounded-2xl flex items-center justify-center transition-all ${
                     micActive && !micMuted
                       ? 'bg-[#3B82F6] text-white shadow-lg shadow-[#3B82F6]/30'
                       : micActive && micMuted
@@ -761,17 +1197,16 @@ export function DiscussionCommPanel({
                       ? 'Giliranmu Berbicara!'
                       : micMuted
                         ? 'Mikrofon Dibisukan'
-                        : 'Suaramu Sedang Disiarkan Langsung'}
+                        : 'Suaramu Sedang Disiarkan'}
                   </p>
                   <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5">
                     {!micActive
-                      ? 'Aktifkan mikrofon agar teman di luar kota/pulau dapat mendengar petunjukmu.'
-                      : `${connectedListenerCount} pendengar terhubung secara langsung.`}
+                      ? 'Aktifkan mikrofon untuk berbicara ke semua pendengar.'
+                      : `${connectedListenerCount} pendengar terhubung${diag.audioFlowing ? ' · audio mengalir' : ''}.`}
                   </p>
                 </div>
               </div>
 
-              {/* Live mic level meter */}
               {micActive && (
                 <div className="max-w-xs mx-auto space-y-1">
                   <div className="w-full h-2 rounded-full bg-slate-200 dark:bg-slate-800 overflow-hidden">
@@ -782,42 +1217,40 @@ export function DiscussionCommPanel({
                       style={{ width: `${micMuted ? 0 : Math.max(4, Math.round(micLevel * 100))}%` }}
                     />
                   </div>
-                  <p className="text-[11px] font-mono text-slate-400">
-                    {micMuted ? 'Mic nonaktif' : 'Indikator suara aktif'}
-                  </p>
                 </div>
               )}
 
-              {/* Controls */}
               {!micActive ? (
                 <button
                   type="button"
                   data-silent="true"
                   disabled={micStarting}
                   onClick={() => void handleStartSpeakerMic()}
-                  className="w-full min-h-[50px] rounded-xl bg-[#3B82F6] hover:bg-[#2563EB] disabled:opacity-50 text-white font-semibold text-sm flex items-center justify-center gap-2"
+                  className="w-full min-h-[48px] px-4 rounded-xl bg-[#3B82F6] hover:bg-[#2563EB] disabled:opacity-50 text-white font-semibold text-sm flex items-center justify-center gap-2"
                 >
                   {micStarting ? (
-                    <Loader2 className="w-4 h-4 animate-spin" />
+                    <Loader2 className="w-4 h-4 animate-spin shrink-0" />
                   ) : (
-                    <Mic className="w-4 h-4" />
+                    <Mic className="w-4 h-4 shrink-0" />
                   )}
-                  <span>{micStarting ? 'Mengakses Mikrofon...' : 'Mulai Bicara (Aktifkan Mic)'}</span>
+                  <span className="truncate">
+                    {micStarting ? 'Mengakses Mic...' : 'Mulai Bicara (Aktifkan Mic)'}
+                  </span>
                 </button>
               ) : (
-                <div className="grid grid-cols-2 gap-2.5">
+                <div className="grid grid-cols-2 gap-2">
                   <button
                     type="button"
                     data-silent="true"
                     onClick={handleToggleSpeakerMute}
-                    className={`min-h-[48px] rounded-xl font-semibold text-xs sm:text-sm flex items-center justify-center gap-2 ${
+                    className={`min-h-[46px] px-2.5 rounded-xl font-semibold text-xs sm:text-sm flex items-center justify-center gap-1.5 min-w-0 ${
                       micMuted
                         ? 'bg-amber-500 text-white hover:bg-amber-600'
                         : 'bg-slate-200 dark:bg-slate-800 text-slate-800 dark:text-slate-100 hover:bg-slate-300 dark:hover:bg-slate-700'
                     }`}
                   >
-                    {micMuted ? <Mic className="w-4 h-4" /> : <MicOff className="w-4 h-4" />}
-                    <span>{micMuted ? 'Nyalakan Mic' : 'Bisukan Mic'}</span>
+                    {micMuted ? <Mic className="w-4 h-4 shrink-0" /> : <MicOff className="w-4 h-4 shrink-0" />}
+                    <span className="truncate">{micMuted ? 'Nyalakan' : 'Bisukan'}</span>
                   </button>
                   <button
                     type="button"
@@ -825,37 +1258,44 @@ export function DiscussionCommPanel({
                       playClick();
                       stopSpeakerBroadcast(true);
                     }}
-                    className="min-h-[48px] rounded-xl bg-rose-500/12 hover:bg-rose-500/20 text-rose-600 dark:text-rose-400 font-semibold text-xs sm:text-sm flex items-center justify-center gap-2"
+                    className="min-h-[46px] px-2.5 rounded-xl bg-rose-500/12 hover:bg-rose-500/20 text-rose-600 dark:text-rose-400 font-semibold text-xs sm:text-sm flex items-center justify-center min-w-0"
                   >
-                    <span>Matikan Mic</span>
+                    <span className="truncate">Matikan Mic</span>
                   </button>
                 </div>
               )}
             </div>
           ) : (
-            /* Listener View — Strictly Receive-Only, zero microphone access! */
-            <div className="rounded-2xl bg-slate-50 dark:bg-[#0B0F17] border border-slate-200 dark:border-slate-800 p-4 sm:p-5 text-center space-y-4">
+            <div className="rounded-2xl bg-slate-50 dark:bg-[#0B0F17] border border-slate-200 dark:border-slate-800 p-4 text-center space-y-3.5">
               <div className="flex flex-col items-center gap-2">
                 <div
-                  className={`w-16 h-16 rounded-2xl flex items-center justify-center ${
+                  className={`w-14 h-14 sm:w-16 sm:h-16 rounded-2xl flex items-center justify-center ${
                     speakerActive && listenerConnState === 'connected'
                       ? 'bg-[#10B981]/15 text-[#10B981]'
-                      : 'bg-slate-200 dark:bg-slate-800 text-slate-500 dark:text-slate-400'
+                      : listenerConnState === 'reconnecting'
+                        ? 'bg-amber-500/15 text-amber-500'
+                        : 'bg-slate-200 dark:bg-slate-800 text-slate-500 dark:text-slate-400'
                   }`}
                 >
                   <Headphones className="w-7 h-7" />
                 </div>
 
-                <div>
-                  <p className="text-sm font-bold text-slate-900 dark:text-white">
+                <div className="min-w-0 w-full">
+                  <p className="text-sm font-bold text-slate-900 dark:text-white break-words">
                     {speakerActive
                       ? listenerConnState === 'connected'
-                        ? `Mendengarkan ${currentSpeaker.name}`
-                        : `Menghubungkan ke suara ${currentSpeaker.name}...`
-                      : `Menunggu ${currentSpeaker.name} mengaktifkan mikrofon`}
+                        ? diag.audioFlowing
+                          ? `Mendengarkan ${currentSpeaker.name}`
+                          : `Terhubung — menunggu audio ${currentSpeaker.name}`
+                        : listenerConnState === 'reconnecting'
+                          ? 'Menghubungkan ulang suara...'
+                          : listenerConnState === 'error'
+                            ? 'Koneksi suara lintas jaringan gagal'
+                            : `Menghubungkan ke ${currentSpeaker.name}...`
+                      : `Menunggu ${currentSpeaker.name} mengaktifkan mic`}
                   </p>
                   <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5">
-                    Mikrofonmu terkunci otomatis selama giliran {currentSpeaker.name}.
+                    Mikrofonmu terkunci otomatis selama giliran ini.
                   </p>
                 </div>
               </div>
@@ -864,14 +1304,14 @@ export function DiscussionCommPanel({
                 <button
                   type="button"
                   onClick={handleEnableRemoteAudio}
-                  className="w-full min-h-[48px] rounded-xl bg-[#10B981] hover:bg-[#059669] text-white font-semibold text-sm flex items-center justify-center gap-2"
+                  className="w-full min-h-[46px] px-3 rounded-xl bg-[#10B981] hover:bg-[#059669] text-white font-semibold text-xs sm:text-sm flex items-center justify-center gap-2"
                 >
-                  <Volume2 className="w-4 h-4" />
+                  <Volume2 className="w-4 h-4 shrink-0" />
                   <span>Ketuk untuk Mengaktifkan Suara</span>
                 </button>
               )}
 
-              <div className="flex flex-wrap items-center justify-center gap-2.5">
+              <div className="flex flex-wrap items-center justify-center gap-2">
                 <button
                   type="button"
                   data-silent="true"
@@ -880,33 +1320,100 @@ export function DiscussionCommPanel({
                     playToggle(!next);
                     setSpeakerDeafened(next);
                   }}
-                  className="min-h-[44px] px-4 rounded-xl bg-slate-200 dark:bg-slate-800 text-xs font-semibold text-slate-700 dark:text-slate-200 flex items-center gap-1.5"
+                  className="min-h-[42px] px-3.5 rounded-xl bg-slate-200 dark:bg-slate-800 text-xs font-semibold text-slate-700 dark:text-slate-200 flex items-center gap-1.5"
                 >
                   {speakerDeafened ? (
                     <>
-                      <VolumeX className="w-4 h-4 text-rose-500" />
-                      <span>Suara Dimatikan</span>
+                      <VolumeX className="w-4 h-4 text-rose-500 shrink-0" />
+                      <span>Speaker Mati</span>
                     </>
                   ) : (
                     <>
-                      <Volume2 className="w-4 h-4 text-[#10B981]" />
+                      <Volume2 className="w-4 h-4 text-[#10B981] shrink-0" />
                       <span>Speaker Aktif</span>
                     </>
                   )}
                 </button>
 
-                {listenerConnState === 'error' && (
-                  <span className="text-xs text-rose-500">
-                    Koneksi suara terganggu — gunakan tab Chat jika perlu.
-                  </span>
+                {speakerActive && (listenerConnState === 'error' || listenerConnState === 'connecting') && (
+                  <button
+                    type="button"
+                    onClick={handleManualListenerRetry}
+                    className="min-h-[42px] px-3.5 rounded-xl bg-[#3B82F6]/12 text-[#3B82F6] dark:text-[#60A5FA] text-xs font-semibold flex items-center gap-1.5"
+                  >
+                    <RefreshCw className="w-3.5 h-3.5 shrink-0" />
+                    <span>Hubungkan Ulang</span>
+                  </button>
                 )}
               </div>
             </div>
           )}
 
-          {/* Quick preview of latest typed clue on current turn */}
+          {/* Collapsible Diagnostics Drawer (no sensitive credentials ever shown) */}
+          <div className="rounded-xl border border-slate-200 dark:border-slate-800/80 overflow-hidden">
+            <button
+              type="button"
+              onClick={() => {
+                playClick();
+                setDiagOpen((v) => !v);
+              }}
+              className="w-full min-h-[40px] px-3.5 flex items-center justify-between gap-2 text-[11px] font-medium text-slate-500 dark:text-slate-400 hover:bg-slate-50 dark:hover:bg-slate-800/40"
+            >
+              <span className="inline-flex items-center gap-1.5 truncate">
+                <Activity className="w-3.5 h-3.5 shrink-0" />
+                <span className="truncate">
+                  Diagnostik · {diag.candidateType !== 'unknown' ? diag.candidateType.toUpperCase() : diag.peerConnectionState}
+                </span>
+              </span>
+              {diagOpen ? (
+                <ChevronUp className="w-4 h-4 shrink-0" />
+              ) : (
+                <ChevronDown className="w-4 h-4 shrink-0" />
+              )}
+            </button>
+            {diagOpen && (
+              <div className="px-3.5 py-3 bg-slate-50 dark:bg-[#0B0F17] border-t border-slate-200 dark:border-slate-800/80 grid grid-cols-2 gap-x-3 gap-y-2 text-[11px] font-mono">
+                <div className="min-w-0">
+                  <span className="text-slate-400 block">TURN Server</span>
+                  <span className={diag.turnConfigured ? 'text-[#10B981]' : 'text-amber-500'}>
+                    {diag.turnConfigured ? `Aktif (${diag.turnMode === 'ephemeral_hmac' ? 'HMAC' : 'Env'})` : 'Belum diatur'}
+                  </span>
+                </div>
+                <div className="min-w-0">
+                  <span className="text-slate-400 block">Candidate</span>
+                  <span className="text-slate-800 dark:text-slate-200">
+                    {diag.candidateType} / {diag.protocol}
+                  </span>
+                </div>
+                <div className="min-w-0">
+                  <span className="text-slate-400 block">ICE State</span>
+                  <span className="text-slate-800 dark:text-slate-200">{diag.iceConnectionState}</span>
+                </div>
+                <div className="min-w-0">
+                  <span className="text-slate-400 block">Gathering</span>
+                  <span className="text-slate-800 dark:text-slate-200">{diag.iceGatheringState}</span>
+                </div>
+                <div className="min-w-0">
+                  <span className="text-slate-400 block">Audio Data</span>
+                  <span className={diag.audioFlowing ? 'text-[#10B981]' : 'text-slate-500'}>
+                    {diag.audioFlowing ? `${Math.round(diag.bytesTransferred / 1024)} KB` : '0 KB'}
+                  </span>
+                </div>
+                <div className="min-w-0">
+                  <span className="text-slate-400 block">RTT / Retry</span>
+                  <span className="text-slate-800 dark:text-slate-200">
+                    {diag.rttMs !== null ? `${diag.rttMs} ms` : '-'} · {diag.reconnectAttempts}/{MAX_RECONNECT_ATTEMPTS}
+                  </span>
+                </div>
+                <div className="col-span-2 pt-1 border-t border-slate-200 dark:border-slate-800 text-slate-500 dark:text-slate-400 break-words">
+                  {diag.lastEvent}
+                </div>
+              </div>
+            )}
+          </div>
+
           {currentTurnClues.length > 0 && (
-            <div className="rounded-xl bg-[#8B5CF6]/10 border border-[#8B5CF6]/30 px-3.5 py-2.5 text-xs sm:text-sm text-slate-800 dark:text-slate-200">
+            <div className="rounded-xl bg-[#8B5CF6]/10 border border-[#8B5CF6]/30 px-3.5 py-2.5 text-xs sm:text-sm text-slate-800 dark:text-slate-200 break-words">
               <span className="font-semibold text-[#8B5CF6] dark:text-[#C4B5FD]">
                 Petunjuk tertulis {currentSpeaker.name}:{' '}
               </span>
@@ -930,7 +1437,7 @@ export function DiscussionCommPanel({
                 return (
                   <div
                     key={c.id}
-                    className={`flex items-start gap-2.5 ${isMine ? 'flex-row-reverse text-right' : ''}`}
+                    className={`flex items-start gap-2 ${isMine ? 'flex-row-reverse text-right' : ''}`}
                   >
                     <div
                       className="w-7 h-7 rounded-lg flex items-center justify-center text-white text-[11px] font-bold shrink-0"
@@ -950,7 +1457,7 @@ export function DiscussionCommPanel({
                           isMine ? 'text-blue-100' : 'text-slate-400'
                         }`}
                       >
-                        {c.senderName} · Ronde {c.round}
+                        {c.senderName} · R{c.round}
                       </p>
                       <p className="break-words">{c.text}</p>
                     </div>
@@ -962,7 +1469,7 @@ export function DiscussionCommPanel({
           </div>
 
           {isSpeaker ? (
-            <div className="flex items-center gap-2">
+            <div className="flex items-center gap-2 min-w-0">
               <input
                 type="text"
                 value={clueInput}
@@ -971,21 +1478,21 @@ export function DiscussionCommPanel({
                   if (e.key === 'Enter') void handleSendClue();
                 }}
                 placeholder="Ketik petunjuk singkatmu..."
-                className="flex-1 min-h-[46px] px-3.5 rounded-xl bg-slate-50 dark:bg-[#0B0F17] border border-slate-300 dark:border-slate-700 text-sm text-slate-900 dark:text-white focus:outline-none focus:ring-2 focus:ring-[#8B5CF6]"
+                className="flex-1 min-w-0 min-h-[46px] px-3 rounded-xl bg-slate-50 dark:bg-[#0B0F17] border border-slate-300 dark:border-slate-700 text-sm text-slate-900 dark:text-white focus:outline-none focus:ring-2 focus:ring-[#8B5CF6]"
               />
               <button
                 type="button"
                 disabled={sendingClue || !clueInput.trim()}
                 onClick={() => void handleSendClue()}
-                className="min-h-[46px] px-4 rounded-xl bg-[#8B5CF6] hover:bg-[#7C3AED] disabled:opacity-45 text-white text-sm font-semibold flex items-center gap-1.5 shrink-0"
+                className="min-h-[46px] px-3.5 sm:px-4 rounded-xl bg-[#8B5CF6] hover:bg-[#7C3AED] disabled:opacity-45 text-white text-sm font-semibold flex items-center gap-1.5 shrink-0"
               >
-                <Send className="w-4 h-4" />
+                <Send className="w-4 h-4 shrink-0" />
                 <span className="hidden sm:inline">Kirim</span>
               </button>
             </div>
           ) : (
-            <div className="min-h-[44px] px-3.5 rounded-xl bg-slate-100 dark:bg-slate-800/70 flex items-center justify-center text-xs text-slate-500 dark:text-slate-400">
-              Hanya <strong className="mx-1 text-slate-700 dark:text-slate-200">{currentSpeaker.name}</strong> yang dapat mengirim petunjuk pada giliran ini.
+            <div className="min-h-[44px] px-3 rounded-xl bg-slate-100 dark:bg-slate-800/70 flex items-center justify-center text-center text-xs text-slate-500 dark:text-slate-400">
+              Hanya <strong className="mx-1 text-slate-700 dark:text-slate-200">{currentSpeaker.name}</strong> yang dapat mengirim petunjuk.
             </div>
           )}
         </div>
@@ -994,7 +1501,7 @@ export function DiscussionCommPanel({
       {/* ---------------- REPEAT REQUEST BUTTON (LISTENERS ONLY — MAX 2X PER TURN) ---------------- */}
       {!isSpeaker && isMyAlive && (
         <div className="pt-2 border-t border-slate-100 dark:border-slate-800/80 flex flex-col sm:flex-row sm:items-center sm:justify-between gap-2.5">
-          <div className="text-xs text-slate-500 dark:text-slate-400">
+          <div className="text-xs text-slate-500 dark:text-slate-400 break-words">
             Kurang jelas mendengar petunjuk {currentSpeaker.name}?
           </div>
           <button
@@ -1002,35 +1509,34 @@ export function DiscussionCommPanel({
             data-silent="true"
             disabled={repeatsRemaining <= 0 || requestingRepeat}
             onClick={() => void handleRequestRepeat()}
-            className={`min-h-[44px] px-4 rounded-xl font-semibold text-xs sm:text-sm flex items-center justify-center gap-2 transition-colors shrink-0 ${
+            className={`w-full sm:w-auto min-h-[44px] px-3.5 rounded-xl font-semibold text-xs flex items-center justify-center gap-2 transition-colors shrink-0 ${
               repeatsRemaining > 0
                 ? 'bg-amber-500 hover:bg-amber-600 text-white'
                 : 'bg-slate-200 dark:bg-slate-800 text-slate-400 cursor-not-allowed'
             }`}
           >
             {requestingRepeat ? (
-              <Loader2 className="w-4 h-4 animate-spin" />
+              <Loader2 className="w-4 h-4 animate-spin shrink-0" />
             ) : (
-              <Repeat2 className="w-4 h-4" />
+              <Repeat2 className="w-4 h-4 shrink-0" />
             )}
-            <span>
+            <span className="truncate">
               {repeatsRemaining > 0
-                ? `Minta Ulang Kata (Sisa: ${repeatsRemaining}/${MAX_REPEAT_REQUESTS})`
-                : `Batas Minta Ulang Habis (0/${MAX_REPEAT_REQUESTS})`}
+                ? `Minta Ulang (Sisa: ${repeatsRemaining}/${MAX_REPEAT_REQUESTS})`
+                : `Batas Habis (0/${MAX_REPEAT_REQUESTS})`}
             </span>
           </button>
         </div>
       )}
 
-      {/* Subtle summary of repeat requests used on current turn (visible to speaker & everyone) */}
       {Object.keys(repeatRequests).length > 0 && (
-        <div className="flex flex-wrap gap-2 text-[11px] text-slate-500 dark:text-slate-400">
+        <div className="flex flex-wrap gap-1.5 text-[11px] text-slate-500 dark:text-slate-400">
           {Object.values(repeatRequests).map((r) => (
             <span
               key={r.requesterUid}
               className="px-2 py-1 rounded-lg bg-amber-500/10 text-amber-700 dark:text-amber-300"
             >
-              {r.requesterName}: minta ulang {r.count}/{MAX_REPEAT_REQUESTS}
+              {r.requesterName}: {r.count}/{MAX_REPEAT_REQUESTS}
             </span>
           ))}
         </div>

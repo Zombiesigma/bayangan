@@ -270,23 +270,23 @@ export function MainMenu({
                 </button>
               </div>
 
-              <div className="mt-5 pt-5 border-t border-slate-100 dark:border-slate-800 grid grid-cols-3 gap-4">
-                <div>
-                  <p className="text-xs text-slate-500 dark:text-slate-400">Total Main</p>
-                  <p className="mt-1 font-mono text-xl font-bold text-slate-900 dark:text-white tabular-nums">
+              <div className="mt-5 pt-5 border-t border-slate-100 dark:border-slate-800 grid grid-cols-3 gap-2 sm:gap-4">
+                <div className="min-w-0">
+                  <p className="text-[11px] sm:text-xs text-slate-500 dark:text-slate-400 truncate">Total Main</p>
+                  <p className="mt-1 font-mono text-lg sm:text-xl font-bold text-slate-900 dark:text-white tabular-nums">
                     {profile.stats.totalGames}
                   </p>
                 </div>
-                <div>
-                  <p className="text-xs text-slate-500 dark:text-slate-400">Kemenangan</p>
-                  <p className="mt-1 font-mono text-xl font-bold text-slate-900 dark:text-white tabular-nums">
+                <div className="min-w-0">
+                  <p className="text-[11px] sm:text-xs text-slate-500 dark:text-slate-400 truncate">Menang</p>
+                  <p className="mt-1 font-mono text-lg sm:text-xl font-bold text-slate-900 dark:text-white tabular-nums">
                     {profile.stats.wins}{' '}
-                    <span className="text-xs font-normal text-slate-500">({winRate}%)</span>
+                    <span className="text-[11px] sm:text-xs font-normal text-slate-500">({winRate}%)</span>
                   </p>
                 </div>
-                <div>
-                  <p className="text-xs text-slate-500 dark:text-slate-400">Peran Favorit</p>
-                  <p className="mt-1 text-sm sm:text-base font-semibold text-slate-900 dark:text-white truncate">
+                <div className="min-w-0">
+                  <p className="text-[11px] sm:text-xs text-slate-500 dark:text-slate-400 truncate">Favorit</p>
+                  <p className="mt-1 text-xs sm:text-base font-semibold text-slate-900 dark:text-white truncate">
                     {favRole}
                   </p>
                 </div>
